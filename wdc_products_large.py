@@ -1,8 +1,9 @@
 import lib
 import pandas as pd
 BASE_PATH = "./data/"
-df_a = pd.read_csv(f"{BASE_PATH}WDC_tableA.csv", encoding='latin1')
-df_b = pd.read_csv(f"{BASE_PATH}WDC_tableB.csv", encoding='latin1')
+df_a = pd.read_csv(f"{BASE_PATH}WDC_tableA.csv", encoding='latin1', on_bad_lines='skip'  )
+df_b = pd.read_csv(f"{BASE_PATH}WDC_tableB.csv", encoding='latin1', on_bad_lines='skip')
+print(f"lines for A={len(df_a)} and B={len(df_b)}")
 if 'id' in df_a.columns:
     df_a = df_a.rename(columns={'id': 'id1'})
 if 'id' in df_b.columns:
@@ -22,7 +23,7 @@ cols=["brand","title"]
 metrics = []
 
 
-
+'''
 #lexical pipeline
 eval_df, blocking_time, recall, precision, f1 =  lib.evaluate_bm25s_blocking(
     df_a,
@@ -32,9 +33,29 @@ eval_df, blocking_time, recall, precision, f1 =  lib.evaluate_bm25s_blocking(
     id_b,
     cols,
     cols,
-    15,
+    10,
     ds
 )
+'''
+
+
+
+eval_df, blocking_time, recall, precision, f1 =  lib.evaluate_tantivy_blocking(
+      df_a,
+      df_b,
+      truth_df,
+      id_a,
+      id_b,
+      cols,
+      cols,
+      10,
+      ds
+)
+
+
+
+
+
 
 
 eval_df.to_csv("WDC_products_results_bm25.csv", index=False)
@@ -67,6 +88,7 @@ metrics.append({
 
 
 
+'''
 
 eval_df, blocking_time, recall, precision, f1  = lib.evaluate_biencoder_scoring(
     df_a = df_a,
@@ -78,7 +100,7 @@ eval_df, blocking_time, recall, precision, f1  = lib.evaluate_biencoder_scoring(
     text_columns_b = cols,
     model_name = 'BAAI/bge-small-en-v1.5', # Blazing fast sentence transformer
     dataset_name = ds,
-    top_k=15
+    top_k=10
 )
 
 metrics.append({
@@ -108,6 +130,8 @@ metrics.append({
      'time' : matching_time
 })
 
+'''
+
 
 
 
@@ -121,7 +145,7 @@ eval_df, blocking_time, recall, precision, f1  =  lib.evaluate_hybrid_pipeline(
     text_columns_b=cols,     # Columns to combine and embed from df_b
     model_name="BAAI/bge-small-en-v1.5",
     fetch_k=40,                # Pull top 2 from BM25 and FAISS (kept small for mock data)
-    final_k=15,                # Return the absolute top 2 fused results
+    final_k=10,                # Return the absolute top 2 fused results
     dataset_name=ds
 )
 
@@ -155,48 +179,6 @@ metrics.append({
 
 
 
-
-'''
-eval_df, blocking_time, recall, precision, f1   =  lib.evaluate_bm25s_blocking(
-    df_a,
-    df_b,
-    truth_df,
-    id_a,
-    id_b,
-    ["normalized_title"],
-    ["normalized_title"],
-    5,
-    ds
-)
-
-metrics.append({
-      'Method': 'Canonical BM25 Blocking',
-      'Precision': precision,
-      'Recall': recall,
-      'F1-Score': f1,
-      'time' : blocking_time
-})
-
-
-
-eval_df.to_csv("ABT-BUY_results_bm25_normal_gpt.csv", index=False)
-
-
-eval_df, matching_time, recall, precision, f1  = lib.run_cross_encoder_evaluation(eval_df,
-                             model_name=cross_model,
-                             total_true_matches=len(truth_df),
-                             batch_size=36,
-                             decision_threshold=0.5
-)
-
-metrics.append({
-     'Method': 'BM25 Canonical Cross Matching',
-     'Precision': precision,
-     'Recall': recall,
-     'F1-Score': f1,
-     'time' : matching_time
-})
-'''
 
 results_df = pd.DataFrame(metrics)
 # 5. Export to CSV

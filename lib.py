@@ -1,3 +1,4 @@
+import numpy as np
 import os
 # 1. Stop JAX from instantly swallowing 75% of your VRAM
 os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
@@ -95,6 +96,345 @@ def run_jaro_winkler_evaluation(eval_df, total_true_matches, decision_threshold=
     print("="*63 + "\n")
 
     return eval_df
+
+
+import re
+
+def clean_query_text(text):
+    if not isinstance(text, str):
+        return ""
+    # Keep ONLY letters, numbers, and spaces. Remove all punctuation and symbols.
+    cleaned = re.sub(r'[^a-zA-Z0-9\s]', ' ', text)
+    # Collapse multiple spaces into a single space
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    return cleaned
+
+
+
+import json
+import tantivy
+
+def evaluate_tantivy_blocking(
+    df_a: pd.DataFrame,
+    df_b: pd.DataFrame,
+    truth_df: pd.DataFrame,
+    id_col_a: str,
+    id_col_b: str,
+    text_columns_a: list,
+    text_columns_b: list,
+    top_k: int = 5,
+    dataset_name: str = "Dataset"
+):
+    print(f"\n{'='*50}")
+    print(f"Executing Tantivy BM25 Blocking: {dataset_name} (Top-{top_k})")
+    print(f"{'='*50}")
+
+    start_time = time.time()
+
+    # 1. Load Data with Pandas (limiting Dataset A to 20k rows to manage scope)
+    #df_a = pd.read_csv(csv_path_a, on_bad_lines='skip')
+    #df_b = pd.read_csv(csv_path_b, on_bad_lines='skip')
+    
+
+    # Standardize IDs
+    df_a = df_a.rename(columns={id_col_a: 'id_A'}).copy()
+    df_b = df_b.rename(columns={id_col_b: 'id_B'}).copy()
+    truth_clean = truth_df.rename(columns={id_col_a: 'id_A', id_col_b: 'id_B'}).copy()
+
+    df_a['id_A'] = df_a['id_A'].astype(str)
+    df_b['id_B'] = df_b['id_B'].astype(str)
+    truth_clean['id_A'] = truth_clean['id_A'].astype(str)
+    truth_clean['id_B'] = truth_clean['id_B'].astype(str)
+
+    # Combine text columns
+    def combine_text(row, cols):
+        return " ".join([str(row[c]).lower() if pd.notna(row[c]) else "" for c in cols])
+
+    df_a['text_A'] = df_a.apply(lambda row: combine_text(row, text_columns_a), axis=1)
+    df_b['text_B'] = df_b.apply(lambda row: combine_text(row, text_columns_b), axis=1)
+
+    print(f"Loaded {len(df_a):,} rows from A and {len(df_b):,} rows from B in {time.time() - start_time:.2f} seconds.")
+
+    # 2. Build Tantivy Inverted Index on Dataset B
+    print("Building Tantivy Inverted Index on Dataset B...")
+    start_time = time.time()
+
+    schema_builder = tantivy.SchemaBuilder()
+    schema_builder.add_text_field("id_B", stored=True)
+    schema_builder.add_text_field("text_B", stored=True)
+    schema = schema_builder.build()
+
+    # Create in-memory index with a generous memory arena for the writer
+    index = tantivy.Index(schema)
+    writer = index.writer(heap_size=100_000_000)
+
+    for _, row in df_b.iterrows():
+        doc = tantivy.Document()
+        doc.add_text("id_B", row['id_B'])
+        doc.add_text("text_B", row['text_B'])
+        writer.add_document(doc)
+
+    writer.commit()
+    print(f"Tantivy Index built in {time.time() - start_time:.2f} seconds.")
+    index.reload()
+    # 3. Batch Query Execution against Dataset A
+    print(f"Executing Tantivy BM25 queries for Dataset A...")
+    start_time = time.time()
+
+    searcher = index.searcher()
+    candidates = []
+    ee=0
+    for _, row in df_a.iterrows():
+        id_a = row['id_A']
+        raw_text_a = row['text_A']
+        #print(f"Query: {id_a} {text_a}")a
+        text_a = clean_query_text(raw_text_a)
+        
+        if not text_a:
+            continue 
+         
+        try:
+            # Parse text_A as a query string against the 'text_B' index field
+            query = index.parse_query(text_a, ["text_B"])
+            top_docs = searcher.search(query, top_k).hits
+
+            #print(top_docs)           
+            for score, doc_address in top_docs:
+                retrieved_doc = searcher.doc(doc_address)
+                #print(retrieved_doc)              
+                id_b = retrieved_doc.get_first("id_B")
+                text_b = retrieved_doc.get_first("text_B")           
+
+                #doc_dict = json.loads(retrieved_doc.to_json())
+                #print(doc_dict)
+                # Extract fields safely from Tantivy's schema layout
+                #id_b = doc_dict.get("id_B", [""])[0]
+                #text_b = doc_dict.get("text_B", [""])[0]
+                #print(" ----- ",id_b, text_b)
+                candidates.append({
+                    'id_A': id_a,
+                    'id_B': id_b,
+                    'text_A': text_a,
+                    'text_B': text_b,
+                    'bm25_score': score
+                })
+        except Exception as e:
+            # Print the exact error message and the query string that caused it
+            print(f"Query Error for text '{text_a}': {e}")
+            ee+=1
+            # Skip malformed/unparseable special character query strings gracefully            
+            continue
+
+    candidates_df = pd.DataFrame(candidates)
+    blocking_time = time.time() - start_time
+    print(f"Queries completed in {blocking_time:.2f} seconds. Exceptions={ee}")
+
+    # 4. Evaluation Metrics
+    total_possible = len(df_a) * len(df_b)
+    total_candidates = len(candidates_df)
+    reduction = 1 - (total_candidates / total_possible) if total_possible > 0 else 0
+
+    print("\n--- Blocking Results ---")
+    print(f"Search Space Reduced From: {total_possible:,} pairs")
+    print(f"Candidate Pairs Generated: {total_candidates:,} pairs")
+    print(f"Reduction Ratio:           {reduction * 100:.4f}%\n")
+
+    truth_clean['is_actual_match'] = 1
+    if not candidates_df.empty:
+        eval_df = candidates_df.merge(
+            truth_clean[['id_A', 'id_B', 'is_actual_match']], 
+            on=['id_A', 'id_B'], 
+            how='left'
+        )
+        eval_df['is_actual_match'] = eval_df['is_actual_match'].fillna(0)
+    else:
+        eval_df = pd.DataFrame(columns=['id_A', 'id_B', 'text_A', 'text_B', 'bm25_score', 'is_actual_match'])
+
+    true_matches_found = eval_df['is_actual_match'].sum() if not eval_df.empty else 0
+    
+    # Restrict true matches to only the subset of Dataset A IDs actually queried
+    loaded_ids_a = set(df_a['id_A'])
+    sub_truth = truth_clean[truth_clean['id_A'].isin(loaded_ids_a)]
+    total_true_matches = len(sub_truth)
+
+    recall = true_matches_found / total_true_matches if total_true_matches > 0 else 0
+    precision = true_matches_found / total_candidates if total_candidates > 0 else 0
+    f1_score = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
+
+    print(f"Total True Matches in Truth File: {total_true_matches:,}")
+    print(f"True Matches Captured by Blocker: {true_matches_found:,}")
+    print(f"Blocking Recall:                  {recall * 100:.2f}%")
+    print(f"Blocking Precision:               {precision * 100:.2f}%")
+    print(f"Blocking F1-Score:                {f1_score * 100:.2f}%")
+    print(f"{'='*50}\n")
+
+    return eval_df, blocking_time, recall, precision, f1_score
+
+
+
+
+import duckdb
+
+def evaluate_duckdb_blocking(
+    csv_path_a: str,
+    csv_path_b: str,
+    truth_df: pd.DataFrame,
+    id_col_a: str,
+    id_col_b: str,
+    text_columns_a: list,
+    text_columns_b: list,
+    top_k: int = 5,
+    dataset_name: str = "Dataset",
+    stem: str = "english"
+):
+    print(f"\n{'='*50}")
+    print(f"Executing DuckDB FTS (BM25) Blocking: {dataset_name} (Top-{top_k})")
+    print(f"{'='*50}")
+
+    con = duckdb.connect(database=':memory:')
+    con.execute("INSTALL fts; LOAD fts;")
+    
+    # Configure generous memory and temp directory settings
+    con.execute("SET memory_limit='16GB';")
+    con.execute("SET temp_directory='/tmp/duckdb_temp';")
+    con.execute("PRAGMA max_temp_directory_size='120GiB';")
+
+    start_time = time.time()
+
+    # Quote column names using double quotes to prevent syntax/binder issues
+    concat_a = " || ' ' || ".join([f"COALESCE(CAST(\"{c}\" AS VARCHAR), '')" for c in text_columns_a])
+    concat_b = " || ' ' || ".join([f"COALESCE(CAST(\"{c}\" AS VARCHAR), '')" for c in text_columns_b])
+
+    # Load CSVs directly with error handling for messy web quotes
+    con.execute(f"""
+        CREATE TEMP TABLE tbl_a AS 
+        SELECT 
+            ROW_NUMBER() OVER () as row_idx,
+            CAST(\"{id_col_a}\" AS VARCHAR) AS id_A,
+            LOWER(TRIM({concat_a})) AS text_A
+        FROM read_csv_auto('{csv_path_a}', strict_mode=false, ignore_errors=true) ;
+    """)
+
+    con.execute(f"""
+        CREATE TEMP TABLE tbl_b AS 
+        SELECT 
+            CAST(\"{id_col_b}\" AS VARCHAR) AS id_B,
+            LOWER(TRIM({concat_b})) AS text_B
+        FROM read_csv_auto('{csv_path_b}', strict_mode=false, ignore_errors=true) ;
+    """)
+
+    truth_clean = truth_df.rename(columns={id_col_a: 'id_A', id_col_b: 'id_B'}).copy()
+    truth_clean['id1'] = truth_clean['id1'].astype(str)
+    truth_clean['id2'] = truth_clean['id2'].astype(str)
+    con.register('truth_table', truth_clean)
+
+    print(f"Data loaded into DuckDB in {time.time() - start_time:.2f} seconds.")
+
+    print(f"Building DuckDB FTS BM25 Index on Dataset B...")
+    start_time = time.time()
+    
+    con.execute(f"""
+        PRAGMA create_fts_index('tbl_b', 'id_B', 'text_B', 
+            stemmer='{stem}', 
+            stopwords='english', 
+            overwrite=1
+        );
+    """)
+    print(f"FTS Index built in {time.time() - start_time:.2f} seconds.")
+
+    print(f"Executing chunked vectorized FTS queries for Dataset A...")
+    start_time = time.time()
+
+    total_a = con.execute("SELECT COUNT(*) FROM tbl_a;").fetchone()[0]
+    chunk_size = 5000
+    all_candidates = []
+
+    # Process Dataset A in chunks to prevent memory/temp space exhaustion
+    for offset in range(0, total_a, chunk_size):
+        chunk_query = f"""
+            WITH chunk_a AS (
+                SELECT id_A, text_A 
+                FROM tbl_a 
+                ORDER BY row_idx
+                LIMIT {chunk_size} OFFSET {offset}
+            ),
+            scored_matches AS (
+                SELECT 
+                    a.id_A,
+                    m.id_B,
+                    a.text_A,
+                    m.text_B,
+                    m.score AS bm25_score
+                FROM chunk_a AS a,
+                LATERAL (
+                    SELECT 
+                        b.id_B, 
+                        b.text_B, 
+                        fts_main_tbl_b.match_bm25(b.id_B, a.text_A) AS score
+                    FROM tbl_b AS b
+                    WHERE a.text_A IS NOT NULL AND TRIM(a.text_A) != ''
+                ) AS m
+                WHERE m.score IS NOT NULL AND m.score > 0
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY a.id_A ORDER BY m.score DESC) <= {top_k}
+            )
+            SELECT id_A, id_B, text_A, text_B, bm25_score FROM scored_matches;
+        """
+        chunk_df = con.execute(chunk_query).fetchdf()
+        if not chunk_df.empty:
+            all_candidates.append(chunk_df)
+
+    if all_candidates:
+        candidates_df = pd.concat(all_candidates, ignore_index=True)
+    else:
+        candidates_df = pd.DataFrame(columns=['id_A', 'id_B', 'text_A', 'text_B', 'bm25_score'])
+
+    blocking_time = time.time() - start_time
+    print(f"Queries completed in {blocking_time:.2f} seconds.")
+
+    total_b = con.execute("SELECT COUNT(*) FROM tbl_b;").fetchone()[0]
+    total_possible = total_a * total_b
+    total_candidates = len(candidates_df)
+    reduction = 1 - (total_candidates / total_possible) if total_possible > 0 else 0
+
+    print("\n--- Blocking Results ---")
+    print(f"Search Space Reduced From: {total_possible:,} pairs")
+    print(f"Candidate Pairs Generated: {total_candidates:,} pairs")
+    print(f"Reduction Ratio:           {reduction * 100:.4f}%\n")
+
+    truth_clean['is_actual_match'] = 1
+    eval_df = candidates_df.merge(
+        truth_clean[['id_A', 'id_B', 'is_actual_match']], 
+        on=['id_A', 'id_B'], 
+        how='left'
+    )
+    eval_df['is_actual_match'] = eval_df['is_actual_match'].fillna(0)
+
+    true_matches_found = eval_df['is_actual_match'].sum()
+    total_true_matches = len(truth_clean)
+
+    recall = true_matches_found / total_true_matches if total_true_matches > 0 else 0
+    precision = true_matches_found / total_candidates if total_candidates > 0 else 0
+    f1_score = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
+
+    print(f"Total True Matches in Truth File: {total_true_matches:,}")
+    print(f"True Matches Captured by Blocker: {true_matches_found:,}")
+    print(f"Blocking Recall:                  {recall * 100:.2f}%")
+    print(f"Blocking Precision:               {precision * 100:.2f}%")
+    print(f"Blocking F1-Score:                {f1_score * 100:.2f}%")
+    print(f"{'='*50}\n")
+
+    con.close()
+
+    return eval_df, blocking_time, recall, precision, f1_score
+
+
+
+
+
+
+
+
+
 
 
 def evaluate_bm25s_blocking(

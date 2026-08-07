@@ -4,8 +4,8 @@ import unicodedata
 import re
 
 BASE_PATH = "./data/large/"
-df_a = pd.read_csv(f"{BASE_PATH}retailer_A.csv", sep=";", encoding='utf-8')
-df_b = pd.read_csv(f"{BASE_PATH}retailer_B.csv", sep=";",encoding='utf-8')
+df_a = pd.read_csv(f"{BASE_PATH}retailer_A_clean.csv", sep=";", encoding='utf-8')
+df_b = pd.read_csv(f"{BASE_PATH}retailer_B_clean.csv", sep=";",encoding='utf-8')
 #df_a.to_csv(f"{BASE_PATH}retailers_A1.csv", index=False)
 #df_b.to_csv(f"{BASE_PATH}retailers_B1.csv", index=False)
 
@@ -60,7 +60,7 @@ def normalize_greek_text(text):
 df_a['name'] = df_a['name'].apply(normalize_greek_text)
 df_b['name'] = df_b['name'].apply(normalize_greek_text)
 
-truth_df = pd.read_csv(f"{BASE_PATH}truth_retailers.csv",sep=";",  encoding="utf-8")
+truth_df = pd.read_csv(f"{BASE_PATH}truth_retailers_clean.csv",sep=";",  encoding="utf-8")
 
 cross_model="cross-encoder/ms-marco-MiniLM-L6-v2"
 #cross_model="cross-encoder/ms-marco-MiniLM-L12-v2"
