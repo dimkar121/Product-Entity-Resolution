@@ -12,7 +12,7 @@ import bm25s
 import faiss
 from sentence_transformers import SentenceTransformer, CrossEncoder, util
 from tqdm.auto import tqdm  # Uses the clean, native Colab progress bar layout
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, pipeline, AutoTokenizer, AutoModelForSequenceClassification
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, pipeline, AutoModelForSequenceClassification, AutoModel
 import Stemmer
 import re
 #from google.colab import drive
@@ -114,6 +114,28 @@ def clean_query_text(text):
 import json
 import tantivy
 
+import psutil
+import resource
+
+def get_current_mem_gb():
+    """Helper to get current RSS memory in GB."""
+    return psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)
+
+
+import shutil
+
+def get_dir_size(path="."):
+    total = 0
+    for dirpath, _, filenames in os.walk(path):
+        for f in filenames:
+            fp = os.path.join(dirpath, f)
+            if not os.path.islink(fp):
+                total += os.path.getsize(fp)
+    return total
+
+
+
+
 def evaluate_tantivy_blocking(
     df_a: pd.DataFrame,
     df_b: pd.DataFrame,
@@ -129,7 +151,11 @@ def evaluate_tantivy_blocking(
     print(f"Executing Tantivy BM25 Blocking: {dataset_name} (Top-{top_k})")
     print(f"{'='*50}")
 
+    # [MEMORY INJECTION 1: Baseline]
+    mem_baseline = get_current_mem_gb()
+
     start_time = time.time()
+
 
     # 1. Load Data with Pandas (limiting Dataset A to 20k rows to manage scope)
     #df_a = pd.read_csv(csv_path_a, on_bad_lines='skip')
@@ -153,6 +179,10 @@ def evaluate_tantivy_blocking(
     df_a['text_A'] = df_a.apply(lambda row: combine_text(row, text_columns_a), axis=1)
     df_b['text_B'] = df_b.apply(lambda row: combine_text(row, text_columns_b), axis=1)
 
+    # [MEMORY INJECTION 2: Data Footprint]
+    mem_after_data = get_current_mem_gb()
+    data_gb = mem_after_data - mem_baseline
+
     print(f"Loaded {len(df_a):,} rows from A and {len(df_b):,} rows from B in {time.time() - start_time:.2f} seconds.")
 
     # 2. Build Tantivy Inverted Index on Dataset B
@@ -164,8 +194,15 @@ def evaluate_tantivy_blocking(
     schema_builder.add_text_field("text_B", stored=True)
     schema = schema_builder.build()
 
+    index_path = "./temp_tantivy_index"
+    if os.path.exists(index_path):
+       shutil.rmtree(index_path)
+    os.makedirs(index_path)
+
+
     # Create in-memory index with a generous memory arena for the writer
-    index = tantivy.Index(schema)
+    #index = tantivy.Index(schema)
+    index = tantivy.Index(schema, path=index_path)
     writer = index.writer(heap_size=100_000_000)
 
     for _, row in df_b.iterrows():
@@ -180,6 +217,10 @@ def evaluate_tantivy_blocking(
     # 3. Batch Query Execution against Dataset A
     print(f"Executing Tantivy BM25 queries for Dataset A...")
     start_time = time.time()
+
+    # [MEMORY INJECTION 3: Index Footprint]
+    mem_after_index = get_current_mem_gb()
+    index_gb = mem_after_index - mem_after_data
 
     searcher = index.searcher()
     candidates = []
@@ -261,6 +302,13 @@ def evaluate_tantivy_blocking(
     precision = true_matches_found / total_candidates if total_candidates > 0 else 0
     f1_score = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
 
+    # [MEMORY INJECTION 4: Absolute Peak via Linux OS]
+    # Linux ru_maxrss is strictly in Kilobytes. Divide by 1024^2 for GB.
+    peak_mem_gb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 ** 2)
+    print(f"Tantivy Peak memory usage: {peak_mem_gb:3f} GB")
+    index_size_mb = get_dir_size(index_path) / (1024 * 1024)
+    print(f"Final Tantivy Index Size on Disk: {index_size_mb:.2f} MB")
+
     print(f"Total True Matches in Truth File: {total_true_matches:,}")
     print(f"True Matches Captured by Blocker: {true_matches_found:,}")
     print(f"Blocking Recall:                  {recall * 100:.2f}%")
@@ -273,165 +321,132 @@ def evaluate_tantivy_blocking(
 
 
 
-import duckdb
+import torch.nn.functional as F
 
-def evaluate_duckdb_blocking(
-    csv_path_a: str,
-    csv_path_b: str,
-    truth_df: pd.DataFrame,
-    id_col_a: str,
-    id_col_b: str,
-    text_columns_a: list,
-    text_columns_b: list,
-    top_k: int = 5,
-    dataset_name: str = "Dataset",
-    stem: str = "english"
-):
-    print(f"\n{'='*50}")
-    print(f"Executing DuckDB FTS (BM25) Blocking: {dataset_name} (Top-{top_k})")
-    print(f"{'='*50}")
+class ColBERTScorer:
+    def __init__(self, model_name: str = "colbert-ir/colbertv2.0", device: str = "cuda"):
+        self.device = device
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        self.model = AutoModel.from_pretrained(model_name, torch_dtype=torch.float16).to(self.device)
+        self.model.eval()
 
-    con = duckdb.connect(database=':memory:')
-    con.execute("INSTALL fts; LOAD fts;")
+    def _encode(self, texts: list, is_query: bool = False, max_length: int = 256):
+        prefix = "[Q] " if is_query else "[D] "
+        prefixed_texts = [prefix + t for t in texts]
+
+        encoded = self.tokenizer(
+            prefixed_texts,
+            padding=True,
+            truncation=True,
+            max_length=max_length,
+            return_tensors="pt"
+        ).to(self.device)
+
+        with torch.no_grad():
+            outputs = self.model(**encoded)
+            embeddings = outputs.last_hidden_state
+            
+            # Apply linear projection if present
+            if hasattr(self.model, "linear"):
+                embeddings = self.model.linear(embeddings)
+                
+            embeddings = F.normalize(embeddings, p=2, dim=2)
+            mask = encoded["attention_mask"].unsqueeze(-1)
+            embeddings = embeddings * mask
+
+        return embeddings, encoded["attention_mask"]
+
+    def score_pairs(self, queries: list, documents: list):
+        """Batch-computes exact ColBERT MaxSim scores between paired queries and docs."""
+        Q, Q_mask = self._encode(queries, is_query=True)
+        D, D_mask = self._encode(documents, is_query=False)
+
+        # Compute dot products between all token pairs in each sequence
+        sim_matrix = torch.bmm(Q, D.transpose(1, 2))  # (batch, Q_len, D_len)
+
+        # Mask out padded tokens in document length
+        D_mask_expanded = D_mask.unsqueeze(1).expand(-1, Q.size(1), -1)
+        sim_matrix[D_mask_expanded == 0] = -1e4
+
+        # MaxSim: max over doc tokens, sum over query tokens
+        max_sim, _ = torch.max(sim_matrix, dim=2)
+        max_sim = max_sim * Q_mask
+        scores = max_sim.sum(dim=1).cpu().tolist()
+
+        return scores
+
+
+def run_colbert_evaluation(eval_df, model_name="colbert-ir/colbertv2.0", total_true_matches=None, batch_size=36, decision_threshold=17):
+    scorer = ColBERTScorer(model_name=model_name)
+    scores, predictions = [], []
+    total_pairs = len(eval_df)
+
+    print(f"\nRunning ColBERT Inference on {total_pairs:,} candidate pairs...")
+    start_time = time.time()
+
+    # [MEMORY INJECTION 1: Reset GPU Peak Stats]
+    # Isolate this phase's VRAM usage by resetting the high-water mark
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+
+    for start_idx in tqdm(range(0, total_pairs, batch_size), desc="Processing Batches"):
+        batch_df = eval_df.iloc[start_idx:start_idx + batch_size]
+        batch_scores = scorer.score_pairs(
+            queries=batch_df['text_A'].tolist(),
+            documents=batch_df['text_B'].tolist()
+        )
+        for score in batch_scores:
+            scores.append(score)
+            predictions.append(1 if score >= decision_threshold else 0)
+
+    matching_time = time.time() - start_time
+    print(f"Inference complete in {matching_time:.2f} seconds.")
+
+    eval_df = eval_df.copy()
+    eval_df['colbert_score'] = scores
+    eval_df['colbert_prediction'] = predictions
+
+    # Metrics
+    colbert_positives = eval_df[eval_df['colbert_prediction'] == 1]
+    true_positives = eval_df[(eval_df['colbert_prediction'] == 1) & (eval_df['is_actual_match'] == 1)].shape[0]
+    false_positives = eval_df[(eval_df['colbert_prediction'] == 1) & (eval_df['is_actual_match'] == 0)].shape[0]
+    total_negatives = eval_df[eval_df['colbert_prediction'] == 0].shape[0]
+    true_negatives = eval_df[(eval_df['colbert_prediction'] == 0) & (eval_df['is_actual_match'] == 0)].shape[0]
+
+    final_precision = true_positives / len(colbert_positives) if len(colbert_positives) > 0 else 0
+    final_recall = true_positives / total_true_matches if total_true_matches > 0 else 0
+    final_f1 = 2 * (final_precision * final_recall) / (final_precision + final_recall) if (final_precision + final_recall) > 0 else 0
+
+    # [MEMORY INJECTION 2: Capture Peak RAM and VRAM]
+    # CPU: Linux ru_maxrss is in KB. Divide by 1024^2 for GB.
+    peak_cpu_gb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 ** 2)
     
-    # Configure generous memory and temp directory settings
-    con.execute("SET memory_limit='16GB';")
-    con.execute("SET temp_directory='/tmp/duckdb_temp';")
-    con.execute("PRAGMA max_temp_directory_size='120GiB';")
+    # GPU: max_memory_allocated is in Bytes. Divide by 1024^3 for GB.
+    peak_gpu_gb = 0.0
+    if torch.cuda.is_available():
+        peak_gpu_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
 
-    start_time = time.time()
-
-    # Quote column names using double quotes to prevent syntax/binder issues
-    concat_a = " || ' ' || ".join([f"COALESCE(CAST(\"{c}\" AS VARCHAR), '')" for c in text_columns_a])
-    concat_b = " || ' ' || ".join([f"COALESCE(CAST(\"{c}\" AS VARCHAR), '')" for c in text_columns_b])
-
-    # Load CSVs directly with error handling for messy web quotes
-    con.execute(f"""
-        CREATE TEMP TABLE tbl_a AS 
-        SELECT 
-            ROW_NUMBER() OVER () as row_idx,
-            CAST(\"{id_col_a}\" AS VARCHAR) AS id_A,
-            LOWER(TRIM({concat_a})) AS text_A
-        FROM read_csv_auto('{csv_path_a}', strict_mode=false, ignore_errors=true) ;
-    """)
-
-    con.execute(f"""
-        CREATE TEMP TABLE tbl_b AS 
-        SELECT 
-            CAST(\"{id_col_b}\" AS VARCHAR) AS id_B,
-            LOWER(TRIM({concat_b})) AS text_B
-        FROM read_csv_auto('{csv_path_b}', strict_mode=false, ignore_errors=true) ;
-    """)
-
-    truth_clean = truth_df.rename(columns={id_col_a: 'id_A', id_col_b: 'id_B'}).copy()
-    truth_clean['id1'] = truth_clean['id1'].astype(str)
-    truth_clean['id2'] = truth_clean['id2'].astype(str)
-    con.register('truth_table', truth_clean)
-
-    print(f"Data loaded into DuckDB in {time.time() - start_time:.2f} seconds.")
-
-    print(f"Building DuckDB FTS BM25 Index on Dataset B...")
-    start_time = time.time()
-    
-    con.execute(f"""
-        PRAGMA create_fts_index('tbl_b', 'id_B', 'text_B', 
-            stemmer='{stem}', 
-            stopwords='english', 
-            overwrite=1
-        );
-    """)
-    print(f"FTS Index built in {time.time() - start_time:.2f} seconds.")
-
-    print(f"Executing chunked vectorized FTS queries for Dataset A...")
-    start_time = time.time()
-
-    total_a = con.execute("SELECT COUNT(*) FROM tbl_a;").fetchone()[0]
-    chunk_size = 5000
-    all_candidates = []
-
-    # Process Dataset A in chunks to prevent memory/temp space exhaustion
-    for offset in range(0, total_a, chunk_size):
-        chunk_query = f"""
-            WITH chunk_a AS (
-                SELECT id_A, text_A 
-                FROM tbl_a 
-                ORDER BY row_idx
-                LIMIT {chunk_size} OFFSET {offset}
-            ),
-            scored_matches AS (
-                SELECT 
-                    a.id_A,
-                    m.id_B,
-                    a.text_A,
-                    m.text_B,
-                    m.score AS bm25_score
-                FROM chunk_a AS a,
-                LATERAL (
-                    SELECT 
-                        b.id_B, 
-                        b.text_B, 
-                        fts_main_tbl_b.match_bm25(b.id_B, a.text_A) AS score
-                    FROM tbl_b AS b
-                    WHERE a.text_A IS NOT NULL AND TRIM(a.text_A) != ''
-                ) AS m
-                WHERE m.score IS NOT NULL AND m.score > 0
-                QUALIFY ROW_NUMBER() OVER (PARTITION BY a.id_A ORDER BY m.score DESC) <= {top_k}
-            )
-            SELECT id_A, id_B, text_A, text_B, bm25_score FROM scored_matches;
-        """
-        chunk_df = con.execute(chunk_query).fetchdf()
-        if not chunk_df.empty:
-            all_candidates.append(chunk_df)
-
-    if all_candidates:
-        candidates_df = pd.concat(all_candidates, ignore_index=True)
-    else:
-        candidates_df = pd.DataFrame(columns=['id_A', 'id_B', 'text_A', 'text_B', 'bm25_score'])
-
-    blocking_time = time.time() - start_time
-    print(f"Queries completed in {blocking_time:.2f} seconds.")
-
-    total_b = con.execute("SELECT COUNT(*) FROM tbl_b;").fetchone()[0]
-    total_possible = total_a * total_b
-    total_candidates = len(candidates_df)
-    reduction = 1 - (total_candidates / total_possible) if total_possible > 0 else 0
-
-    print("\n--- Blocking Results ---")
-    print(f"Search Space Reduced From: {total_possible:,} pairs")
-    print(f"Candidate Pairs Generated: {total_candidates:,} pairs")
-    print(f"Reduction Ratio:           {reduction * 100:.4f}%\n")
-
-    truth_clean['is_actual_match'] = 1
-    eval_df = candidates_df.merge(
-        truth_clean[['id_A', 'id_B', 'is_actual_match']], 
-        on=['id_A', 'id_B'], 
-        how='left'
-    )
-    eval_df['is_actual_match'] = eval_df['is_actual_match'].fillna(0)
-
-    true_matches_found = eval_df['is_actual_match'].sum()
-    total_true_matches = len(truth_clean)
-
-    recall = true_matches_found / total_true_matches if total_true_matches > 0 else 0
-    precision = true_matches_found / total_candidates if total_candidates > 0 else 0
-    f1_score = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
-
-    print(f"Total True Matches in Truth File: {total_true_matches:,}")
-    print(f"True Matches Captured by Blocker: {true_matches_found:,}")
-    print(f"Blocking Recall:                  {recall * 100:.2f}%")
-    print(f"Blocking Precision:               {precision * 100:.2f}%")
-    print(f"Blocking F1-Score:                {f1_score * 100:.2f}%")
-    print(f"{'='*50}\n")
-
-    con.close()
-
-    return eval_df, blocking_time, recall, precision, f1_score
+    print(f"ColBERT Peak CPU Memory (Max RSS)   : {peak_cpu_gb:.3f} GB")
+    print(f"ColBERT Peak GPU Memory (VRAM)      : {peak_gpu_gb:.3f} GB")
 
 
+    print("\n" + "="*20 + " FINAL CASCADE RESULTS " + "="*20)
+    print(f"Total Database True Matches : {total_true_matches:,}")
+    print(f"Total Candidates Evaluated  : {total_pairs:,}")
+    print("="*63)
+    print(f"Pipeline True Positives     : {true_positives:,}")
+    print(f"Pipeline False Positives    : {false_positives:,}")
+    print("="*63)
+    print(f"Pipeline True Negatives     : {true_negatives:,}")
+    print(f"Pipeline Total Negatives    : {total_negatives:,}")
+    print("="*63)
+    print(f"Final System Precision      : {final_precision * 100:.2f}%")
+    print(f"Final System Recall         : {final_recall * 100:.2f}%")
+    print(f"Final System F1-Score       : {final_f1 * 100:.2f}%")
+    print("="*63 + "\n")
 
-
-
-
+    return eval_df, matching_time, final_recall, final_precision, final_f1
 
 
 
@@ -573,6 +588,7 @@ def evaluate_bm25s_blocking(
     return  eval_df, blocking_time, recall, precision, f1_score 
 
 
+
 def run_cross_encoder_evaluation(eval_df, model_name,  total_true_matches, batch_size=36, decision_threshold=0.5):
     """
     Executes Cross-Encoder inference over candidate pairs and calculates final cascade metrics.
@@ -588,6 +604,11 @@ def run_cross_encoder_evaluation(eval_df, model_name,  total_true_matches, batch
     Returns:
         pd.DataFrame: The original dataframe appended with 'ce_probability' and 'ce_prediction'.
     """
+
+    # [MEMORY INJECTION 1: Reset GPU High-Water Mark]
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
 
     #model_name = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     #model_id = "cross-encoder/nli-deberta-v3-base"
@@ -642,8 +663,8 @@ def run_cross_encoder_evaluation(eval_df, model_name,  total_true_matches, batch
 
         del encoded_inputs
         del outputs
-        gc.collect()
-        torch.cuda.empty_cache() 
+        #gc.collect()
+        #torch.cuda.empty_cache() 
 
     matching_time = time.time() - start_time
     print(f"Inference complete in {matching_time:.2f} seconds.")
@@ -666,6 +687,18 @@ def run_cross_encoder_evaluation(eval_df, model_name,  total_true_matches, batch
     final_precision = true_positives / len(ce_positives) if len(ce_positives) > 0 else 0
     final_recall = true_positives / total_true_matches if total_true_matches > 0 else 0
     final_f1 = 2 * (final_precision * final_recall) / (final_precision + final_recall) if (final_precision + final_recall) > 0 else 0
+
+    # [MEMORY INJECTION 2: Capture Peak RAM and VRAM]
+    # CPU Peak: ru_maxrss is in Kilobytes on Linux. Divide by 1024^2 for GB.
+    peak_cpu_gb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 ** 2)
+    
+    # GPU Peak: max_memory_allocated is in Bytes. Divide by 1024^3 for GB.
+    peak_gpu_gb = 0.0
+    if torch.cuda.is_available():
+        peak_gpu_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
+
+    print(f"Cross-Encoder Peak CPU Memory (Max RSS)   : {peak_cpu_gb:.3f} GB")
+    print(f"Cross-Encoder Peak GPU Memory (Allocated) : {peak_gpu_gb:.3f} GB")
 
     # ----------------------------------------------------
     # Stage 3: Results Output
@@ -708,6 +741,10 @@ def evaluate_biencoder_scoring(
     print(f"Model: {model_name}")
     #print(f"Weight: {semantic_weight*100:.0f}% Semantic | {(1-semantic_weight)*100:.0f}% Lexical")
     print(f"{'='*50}")
+    # [MEMORY INJECTION 1: Reset GPU High-Water Mark]
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
     start_time = time.time()
 
 
@@ -736,6 +773,9 @@ def evaluate_biencoder_scoring(
     faiss.normalize_L2(embeddings_a )
     faiss.normalize_L2(embeddings_b )
 
+    # [MEMORY INJECTION 2: Pre-FAISS CPU Baseline]
+    mem_before_faiss = get_current_mem_gb()
+
     # 3. Define index parameters
     dimension = embeddings_b.shape[1] # The size of your embeddings (e.g., 384 or 768)
     M = 32                        # The number of spatial neighbors per node. 32 is a good default.
@@ -746,6 +786,11 @@ def evaluate_biencoder_scoring(
     # 5. Add embeddings_b (your database) to the index
     print(f"Adding {embeddings_b.shape[0]} vectors to the HNSW index...")
     index.add(embeddings_b)
+
+    # [MEMORY INJECTION 3: FAISS Overhead]
+    mem_after_faiss = get_current_mem_gb()
+    faiss_gb = mem_after_faiss - mem_before_faiss
+    print(f"-> FAISS HNSW Index RAM Overhead: {faiss_gb:.3f} GB")
 
     # 6. Query the index with embeddings_a
     k = top_k # Number of top results you want to retrieve per query
@@ -812,6 +857,15 @@ def evaluate_biencoder_scoring(
     recall = true_matches_found / total_true_matches if total_true_matches > 0 else 0
     precision = true_matches_found / total_candidates if total_candidates > 0 else 0
     f1_score = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
+ 
+    # [MEMORY INJECTION 4: Capture Absolute Peaks]
+    peak_cpu_gb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 ** 2)
+    peak_gpu_gb = torch.cuda.max_memory_allocated() / (1024 ** 3) if torch.cuda.is_available() else 0.0
+    
+    print(f"\n--- Resource Utilization ---")
+    print(f"Bi-Encoder Peak CPU Memory (Max RSS)   : {peak_cpu_gb:.3f} GB")
+    print(f"Bi-Encoder Peak GPU Memory (Allocated) : {peak_gpu_gb:.3f} GB")
+    print(f"Bi-Encoder FAISS HNSW Index Size       : {faiss_gb:.3f} GB")
 
     print(f"Total True Matches in Truth File: {total_true_matches:,}")
     print(f"True Matches Captured by Blocker: {true_matches_found:,}")
@@ -825,6 +879,9 @@ def evaluate_biencoder_scoring(
 
 
 
+def get_current_mem_gb():
+    return psutil.Process().memory_info().rss / (1024 ** 3)
+
 def evaluate_hybrid_pipeline(
     df_a: pd.DataFrame,
     df_b: pd.DataFrame,
@@ -834,55 +891,77 @@ def evaluate_hybrid_pipeline(
     text_columns_a: list,
     text_columns_b: list,
     model_name: str = 'all-MiniLM-L6-v2',
-    fetch_k: int = 50,  # How many to pull from each model for fusion
-    final_k: int = 5,   # How many final fused candidates to evaluate
-    rrf_k: int = 60,    # Smoothing constant for RRF
+    fetch_k: int = 50,
+    final_k: int = 5,
+    rrf_k: int = 60,
     dataset_name: str = "Dataset"
 ):
     print(f"\n{'='*60}")
-    print(f"Executing Hybrid Retrieval & Fusion: {dataset_name}")
+    print(f"Executing Hybrid Retrieval (Tantivy + FAISS HNSW): {dataset_name}")
     print(f"Over-fetching top-{fetch_k} -> Fusing -> Returning top-{final_k}")
     print(f"{'='*60}")
     total_start_time = time.time()
 
-    # 1. Standardize IDs & Setup
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+    mem_baseline = get_current_mem_gb()
+
+    # 1. Standardize IDs & Text
     df_a = df_a.rename(columns={id_col_a: 'id_A'}).copy()
     df_b = df_b.rename(columns={id_col_b: 'id_B'}).copy()
     truth_df = truth_df.rename(columns={id_col_a: 'id_A', id_col_b: 'id_B'}).copy()
 
-    # Fast ID lookups
-    ids_a = df_a['id_A'].values
-    ids_b = df_b['id_B'].values
+    df_a['id_A'] = df_a['id_A'].astype(str)
+    df_b['id_B'] = df_b['id_B'].astype(str)
+    truth_df['id_A'] = truth_df['id_A'].astype(str)
+    truth_df['id_B'] = truth_df['id_B'].astype(str)
 
-    # 2. Combine Text Columns
     def combine_text(row, cols):
-        return " ".join([str(row[c]) if pd.notna(row[c]) else "" for c in cols])
+        return " ".join([str(row[c]).lower() if pd.notna(row[c]) else "" for c in cols])
 
-    print("Combining text columns...")
     df_a['text_A'] = df_a.apply(lambda row: combine_text(row, text_columns_a), axis=1)
     df_b['text_B'] = df_b.apply(lambda row: combine_text(row, text_columns_b), axis=1)
 
+    ids_a = df_a['id_A'].values
+    ids_b = df_b['id_B'].values
     texts_a = df_a['text_A'].values
     texts_b = df_b['text_B'].values
+
+    mem_after_data = get_current_mem_gb()
+
     # =================================================================
-    # PHASE 1: LEXICAL RETRIEVAL (BM25s)
+    # PHASE 1: LEXICAL RETRIEVAL (Tantivy Inverted Index)
     # =================================================================
-    print(f"\n--- Phase 1: BM25s Lexical Search ---")
+    print("\n--- Phase 1: Tantivy BM25 Indexing & Search ---")
     start_time = time.time()
-    corpus_tokens = bm25s.tokenize(df_b['text_B'].tolist(), show_progress=False)
-    query_tokens = bm25s.tokenize(df_a['text_A'].tolist(), show_progress=False)
 
-    retriever = bm25s.BM25()
-    retriever.index(corpus_tokens)
+    schema_builder = tantivy.SchemaBuilder()
+    schema_builder.add_text_field("id_B", stored=True)
+    schema_builder.add_text_field("text_B", stored=True)
+    schema = schema_builder.build()
 
-    # Retrieve fetch_k results (we get both the indices AND the raw scores)
-    bm25_results, bm25_scores = retriever.retrieve(query_tokens, k=fetch_k)
-    print(f"BM25 Search completed in {time.time() - start_time:.2f} seconds.")
+    tantivy_index = tantivy.Index(schema)
+    writer = tantivy_index.writer(heap_size=100_000_000)
+
+    for _, row in df_b.iterrows():
+        doc = tantivy.Document()
+        doc.add_text("id_B", row['id_B'])
+        doc.add_text("text_B", row['text_B'])
+        writer.add_document(doc)
+
+    writer.commit()
+    tantivy_index.reload()
+    searcher = tantivy_index.searcher()
+
+    mem_after_tantivy = get_current_mem_gb()
+    tantivy_gb = mem_after_tantivy - mem_after_data
+    print(f"Tantivy index built in {time.time() - start_time:.2f} seconds.")
 
     # =================================================================
-    # PHASE 2: SEMANTIC RETRIEVAL (Bi-Encoder + FAISS)
+    # PHASE 2: SEMANTIC RETRIEVAL (Bi-Encoder + FAISS HNSW)
     # =================================================================
-    print(f"\n--- Phase 2: Bi-Encoder Semantic Search ---")
+    print("\n--- Phase 2: Bi-Encoder Semantic Search ---")
     start_time = time.time()
     model = SentenceTransformer(model_name)
 
@@ -893,69 +972,75 @@ def evaluate_hybrid_pipeline(
     faiss.normalize_L2(embeddings_b)
 
     dimension = embeddings_b.shape[1]
-    index = faiss.IndexHNSWFlat(dimension, 32, faiss.METRIC_INNER_PRODUCT)
-    index.add(embeddings_b)
+    faiss_index = faiss.IndexHNSWFlat(dimension, 32, faiss.METRIC_INNER_PRODUCT)
+    faiss_index.hnsw.efSearch = 64
+    faiss_index.add(embeddings_b)
 
-    # Retrieve fetch_k results (we get both the distances/scores AND the indices)
-    faiss_distances, faiss_indices = index.search(embeddings_a, fetch_k)
-    print(f"Semantic Search completed in {time.time() - start_time:.2f} seconds.")
+    # Batch search FAISS for all queries at once
+    faiss_distances, faiss_indices = faiss_index.search(embeddings_a, fetch_k)
+
+    mem_after_faiss = get_current_mem_gb()
+    faiss_gb = mem_after_faiss - mem_after_tantivy
+    print(f"FAISS HNSW built & queried in {time.time() - start_time:.2f} seconds.")
 
     # =================================================================
-    # PHASE 3: RECIPROCAL RANK FUSION (RRF) & SCORE TRACKING
+    # PHASE 3: RECIPROCAL RANK FUSION (RRF)
     # =================================================================
-    print(f"\n--- Phase 3: Fusing Results (RRF) ---")
+    print("\n--- Phase 3: Reciprocal Rank Fusion ---")
     start_time = time.time()
     fused_results_list = []
 
-    # Iterate through every query
     for i, actual_id_A in enumerate(ids_a):
-        rrf_scores = {}
         actual_text_A = texts_a[i]
-        # Track raw scores locally for this specific query
+        rrf_scores = {}
         raw_bm25_tracker = {}
         raw_faiss_tracker = {}
         text_b_tracker = {}
-        # 1. Add BM25 ranks and scores to our trackers
-        # We zip the results with the scores so they stay aligned
-        for rank, (target_idx, raw_score) in enumerate(zip(bm25_results[i], bm25_scores[i]), start=1):
-            if target_idx < len(ids_b): # Safety check
-                actual_id_B = ids_b[target_idx]
-                text_b_tracker[actual_id_B] = texts_b[target_idx]
-                rrf_scores[actual_id_B] = rrf_scores.get(actual_id_B, 0.0) + 1.0 / (rrf_k + rank)
-                raw_bm25_tracker[actual_id_B] = float(raw_score)
 
-        # 2. Add FAISS ranks and scores to our trackers
+        # 1. Retrieve Tantivy BM25 candidates for query i
+        if actual_text_A.strip():
+            try:
+                query = tantivy_index.parse_query(actual_text_A, ["text_B"])
+                top_docs = searcher.search(query, fetch_k).hits
+                for rank, (score, doc_addr) in enumerate(top_docs, start=1):
+                    doc = searcher.doc(doc_addr)
+                    target_id_b = doc.get_first("id_B")
+                    target_text_b = doc.get_first("text_B")
+
+                    text_b_tracker[target_id_b] = target_text_b
+                    rrf_scores[target_id_b] = rrf_scores.get(target_id_b, 0.0) + 1.0 / (rrf_k + rank)
+                    raw_bm25_tracker[target_id_b] = float(score)
+            except Exception:
+                pass
+
+        # 2. Add FAISS candidates for query i
         for rank, (target_idx, raw_score) in enumerate(zip(faiss_indices[i], faiss_distances[i]), start=1):
-            if target_idx != -1: # FAISS returns -1 for empty neighbors
-                actual_id_B = ids_b[target_idx]
-                text_b_tracker[actual_id_B] = texts_b[target_idx]
-                rrf_scores[actual_id_B] = rrf_scores.get(actual_id_B, 0.0) + 1.0 / (rrf_k + rank)
-                raw_faiss_tracker[actual_id_B] = float(raw_score)
+            if target_idx != -1:
+                target_id_b = ids_b[target_idx]
+                text_b_tracker[target_id_b] = texts_b[target_idx]
+                rrf_scores[target_id_b] = rrf_scores.get(target_id_b, 0.0) + 1.0 / (rrf_k + rank)
+                raw_faiss_tracker[target_id_b] = float(raw_score)
 
-        # 3. Sort by fused score and slice the top final_k
+        # 3. Sort by fused score and select top final_k
         sorted_candidates = sorted(rrf_scores.items(), key=lambda item: item[1], reverse=True)[:final_k]
 
-        # 4. Append to final list with all three scores included
         for final_rank, (actual_id_B, score) in enumerate(sorted_candidates, start=1):
-            final_text_B = text_b_tracker[actual_id_B]
             fused_results_list.append({
                 'id_A': actual_id_A,
                 'id_B': actual_id_B,
                 'rrf_score': score,
                 'fused_rank': final_rank,
                 'text_A': actual_text_A,
-                'text_B': final_text_B,
-                # .get() safely returns 0.0 if the model completely missed this candidate
+                'text_B': text_b_tracker.get(actual_id_B, ""),
                 'BM25 score': raw_bm25_tracker.get(actual_id_B, 0.0),
                 'Inner product score': raw_faiss_tracker.get(actual_id_B, 0.0)
             })
 
     fused_df = pd.DataFrame(fused_results_list)
-    blocking_time = time.time() - start_time
-    print(f"Fusion completed in {blocking_time:.2f} seconds.")
+    print(f"Fusion completed in {time.time() - start_time:.2f} seconds.")
 
     # =================================================================
-    # PHASE 4: EVALUATION
+    # PHASE 4: EVALUATION & METRICS
     # =================================================================
     truth_df['is_actual_match'] = 1
     eval_df = fused_df.merge(truth_df[['id_A', 'id_B', 'is_actual_match']], on=['id_A', 'id_B'], how='left')
@@ -968,95 +1053,28 @@ def evaluate_hybrid_pipeline(
     recall = true_matches_found / total_true_matches if total_true_matches > 0 else 0
     precision = true_matches_found / total_candidates if total_candidates > 0 else 0
     f1_score = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
+    exec_time = time.time() - total_start_time
+
+    peak_cpu_gb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 ** 2)
+    peak_gpu_gb = torch.cuda.max_memory_allocated() / (1024 ** 3) if torch.cuda.is_available() else 0.0
 
     print("\n" + "="*60)
-    print("HYBRID PIPELINE RESULTS")
+    print("HYBRID PIPELINE RESULTS (TANTIVY + FAISS)")
     print("="*60)
-    print(f"Total True Matches in Truth File: {total_true_matches:,}")
-    print(f"True Matches Captured by Hybrid:  {int(true_matches_found):,}")
+    print(f"Data Prep Overhead:       {mem_after_data - mem_baseline:.3f} GB")
+    print(f"Tantivy Index Overhead:   {tantivy_gb:.3f} GB")
+    print(f"FAISS HNSW Size:          {faiss_gb:.3f} GB")
+    print(f"Peak CPU RAM (Max RSS):   {peak_cpu_gb:.3f} GB")
+    print(f"Peak GPU VRAM:            {peak_gpu_gb:.3f} GB")
     print("-" * 30)
-    print(f"Hybrid Recall:                    {recall * 100:.2f}%")
-    print(f"Hybrid Precision:                 {precision * 100:.2f}%")
-    print(f"Hybrid F1-Score:                  {f1_score * 100:.2f}%")
-    print(f"Total Execution Time:             {time.time() - total_start_time:.2f} seconds")
+    print(f"Total True Matches:       {total_true_matches:,}")
+    print(f"Captured by Hybrid:       {int(true_matches_found):,}")
+    print(f"Hybrid Recall:            {recall * 100:.2f}%")
+    print(f"Hybrid Precision:         {precision * 100:.2f}%")
+    print(f"Hybrid F1-Score:          {f1_score * 100:.2f}%")
+    print(f"Total Execution Time:     {exec_time:.2f} seconds")
     print("="*60 + "\n")
 
-    return eval_df, blocking_time, recall, precision, f1_score
+    return eval_df, exec_time, recall, precision, f1_score
 
 
-
-
-def evaluate_custom_model(
-    test_set_df: pd.DataFrame,
-    model_name: str,
-    precision_threshold: float = 0.50
-):
-    print(f"\n{'='*60}")
-    print(f"Executing Custom Cross-Encoder Evaluation")
-    print(f"Model: {model_name}")
-    print(f"Applying strict Precision Threshold: >= {precision_threshold}")
-    print(f"{'='*60}")
-
-    gc.collect()
-    torch.cuda.empty_cache()
-    print("GPU Memory Cleared! Safe to load the Cross-Encoder.")
-
-    start_time = time.time()
-
-    # 1. Load the model
-    print("Loading custom model...")
-    cross_encoder = CrossEncoder(model_name, max_length=512)
-
-    # 2. Format inputs for the Cross-Encoder
-    # (test_set_df already has text_A and text_B from the master split!)
-    print(f"Scoring {len(test_set_df):,} test candidate pairs...")
-    sentence_pairs = test_set_df[['text_A', 'text_B']].values.tolist()
-
-    # 3. Predict the scores
-    # Because our custom model used num_labels=1, it natively outputs a 1D array.
-    # We don't need slicing or softmax here!
-    cross_scores = cross_encoder.predict(sentence_pairs, batch_size=16, show_progress_bar=True)
-
-    # We make a copy to avoid SettingWithCopy warnings
-    scored_df = test_set_df.copy()
-    scored_df['cross_encoder_score'] = cross_scores
-
-    # 4. Enforce Perfect Precision via Thresholding
-    scored_df['final_prediction'] = (scored_df['cross_encoder_score'] >= precision_threshold).astype(int)
-
-    # Filter down to ONLY the confident matches
-    final_confident_matches = scored_df[scored_df['final_prediction'] == 1].copy()
-
-    # Sort them so the absolute best matches are at the top
-    final_confident_matches = final_confident_matches.sort_values(
-        by=['id_A', 'cross_encoder_score'],
-        ascending=[True, False]
-    )
-
-    print(f"Re-ranking completed in {time.time() - start_time:.2f} seconds.")
-
-    # ==========================================
-    # 5. EVALUATE FINAL METRICS
-    # ==========================================
-    total_true_matches_in_universe = test_set_df['is_actual_match'].sum()
-
-    true_positives = len(final_confident_matches[final_confident_matches['is_actual_match'] == 1])
-    false_positives = len(final_confident_matches[final_confident_matches['is_actual_match'] == 0])
-    total_predicted = true_positives + false_positives
-
-    final_recall = true_positives / total_true_matches_in_universe if total_true_matches_in_universe > 0 else 0
-    final_precision = true_positives / total_predicted if total_predicted > 0 else 0
-    final_f1 = 2 * (final_precision * final_recall) / (final_precision + final_recall) if (final_precision + final_recall) > 0 else 0
-
-    print("\n--- Final Test Set Results (Global Threshold) ---")
-    print(f"Total True Matches Hidden in Test Set: {total_true_matches_in_universe:,}")
-    print(f"Confident Matches Guessed by Model:    {total_predicted:,}")
-    print(f"Correct Guesses (True Positives):      {true_positives:,}")
-    print(f"Mistakes (False Positives):            {false_positives:,}")
-    print("-" * 35)
-    print(f"Test Recall:                           {final_recall * 100:.2f}%")
-    print(f"Test Precision:                        {final_precision * 100:.2f}%")
-    print(f"Test F1-Score:                         {final_f1 * 100:.2f}%\n")
-
-    # Return the filtered dataframe (and drop the bulky text so it's easy to read)
-    return final_confident_matches.drop(columns=['text_A', 'text_B'])

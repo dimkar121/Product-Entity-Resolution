@@ -3,16 +3,15 @@ import pandas as pd
 import unicodedata
 import re
 
-BASE_PATH = "./data/large/"
-df_a = pd.read_csv(f"{BASE_PATH}retailer_A_clean.csv", sep=";", encoding='utf-8')
-df_b = pd.read_csv(f"{BASE_PATH}retailer_B_clean.csv", sep=";",encoding='utf-8')
-#df_a.to_csv(f"{BASE_PATH}retailers_A1.csv", index=False)
-#df_b.to_csv(f"{BASE_PATH}retailers_B1.csv", index=False)
+BASE_PATH = "./data/"
+df_a = pd.read_csv(f"{BASE_PATH}retailer_A_dirty.csv", sep=";", encoding='utf-8') #  or _clean.csv
+df_b = pd.read_csv(f"{BASE_PATH}retailer_B_dirty.csv",  sep=";",encoding='utf-8')
 
 if 'id' in df_a.columns:
     df_a = df_a.rename(columns={'id': 'idA'})
 if 'id' in df_b.columns:
     df_b = df_b.rename(columns={'id': 'idB'})
+
 
 
 
@@ -57,10 +56,10 @@ def normalize_greek_text(text):
 
 
 
-df_a['name'] = df_a['name'].apply(normalize_greek_text)
-df_b['name'] = df_b['name'].apply(normalize_greek_text)
+#df_a['name'] = df_a['name'].apply(normalize_greek_text)
+#df_b['name'] = df_b['name'].apply(normalize_greek_text)
 
-truth_df = pd.read_csv(f"{BASE_PATH}truth_retailers_clean.csv",sep=";",  encoding="utf-8")
+truth_df = pd.read_csv(f"{BASE_PATH}truth_retailers_dirty.csv", sep=";", encoding="utf-8")
 
 cross_model="cross-encoder/ms-marco-MiniLM-L6-v2"
 #cross_model="cross-encoder/ms-marco-MiniLM-L12-v2"
@@ -76,6 +75,7 @@ cols_a=["name"]
 cols_b=["name"]
 
 metrics = []
+
 
 #lexical pipeline
 eval_df, blocking_time, recall, precision, f1 =  lib.evaluate_bm25s_blocking(
@@ -120,6 +120,19 @@ metrics.append({
 })
 
 
+eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+                               total_true_matches=len(truth_df),
+)
+
+
+metrics.append({
+      'Method': 'BM25 Colbert Matching',
+      'Precision': precision,
+      'Recall': recall,
+      'F1-Score': f1,
+      'time' : matching_time
+})
+
 
 
 
@@ -162,7 +175,18 @@ metrics.append({
      'time' : matching_time
 })
 
+eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+                               total_true_matches=len(truth_df),
+)
 
+
+metrics.append({
+      'Method': 'Bi-Encoder Colbert Matching',
+      'Precision': precision,
+      'Recall': recall,
+      'F1-Score': f1,
+      'time' : matching_time
+})
 
 
 eval_df, blocking_time, recall, precision, f1  =  lib.evaluate_hybrid_pipeline(
@@ -191,6 +215,7 @@ metrics.append({
 
 eval_df.to_csv("RETAILERS_results_hybrid.csv", index=False)
 
+
 eval_df, matching_time, recall, precision, f1  = lib.run_cross_encoder_evaluation(eval_df,
                              model_name=cross_model,
                              total_true_matches=len(truth_df),
@@ -207,11 +232,27 @@ metrics.append({
 })
 
 
+eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+                               total_true_matches=len(truth_df),
+)
+
+
+metrics.append({
+      'Method': 'hybrid Colbert Matching',
+      'Precision': precision,
+      'Recall': recall,
+      'F1-Score': f1,
+      'time' : matching_time
+})
+
+
+
+
 
 
 
 results_df = pd.DataFrame(metrics)
-results_df.to_csv('RETAILERS_metrics.csv', index=False)
+results_df.to_csv('RETAILERS_dirty_metrics.csv', index=False)
 
 
 

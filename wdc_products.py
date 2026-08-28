@@ -1,8 +1,9 @@
 import lib
 import pandas as pd
 BASE_PATH = "./data/"
-df_a = pd.read_csv(f"{BASE_PATH}WDC_tableA_filtered.csv", encoding='latin1')
-df_b = pd.read_csv(f"{BASE_PATH}WDC_tableB_filtered.csv", encoding='latin1')
+df_a = pd.read_csv(f"{BASE_PATH}WDC_tableA.csv", encoding='latin1', on_bad_lines='skip'  )
+df_b = pd.read_csv(f"{BASE_PATH}WDC_tableB.csv", encoding='latin1', on_bad_lines='skip')
+print(f"lines for A={len(df_a)} and B={len(df_b)}")
 if 'id' in df_a.columns:
     df_a = df_a.rename(columns={'id': 'id1'})
 if 'id' in df_b.columns:
@@ -23,18 +24,20 @@ metrics = []
 
 
 
-#lexical pipeline
-eval_df, blocking_time, recall, precision, f1 =  lib.evaluate_bm25s_blocking(
-    df_a,
-    df_b,
-    truth_df,
-    id_a,
-    id_b,
-    cols,
-    cols,
-    10,
-    ds
+
+eval_df, blocking_time, recall, precision, f1 =  lib.evaluate_tantivy_blocking(
+      df_a,
+      df_b,
+      truth_df,
+      id_a,
+      id_b,
+      cols,
+      cols,
+      10,
+      ds
 )
+
+
 
 
 eval_df.to_csv("WDC_products_results_bm25.csv", index=False)
@@ -63,6 +66,23 @@ metrics.append({
      'F1-Score': f1,
      'time' : matching_time
 })
+
+
+eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+                               total_true_matches=len(truth_df),
+)
+
+
+metrics.append({
+      'Method': 'BM25 Colbert Matching',
+      'Precision': precision,
+      'Recall': recall,
+      'F1-Score': f1,
+      'time' : matching_time
+})
+
+
+
 
 
 
@@ -108,6 +128,18 @@ metrics.append({
      'time' : matching_time
 })
 
+eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+                               total_true_matches=len(truth_df),
+)
+
+
+metrics.append({
+      'Method': 'Bi-Encoder Colbert Matching',
+      'Precision': precision,
+      'Recall': recall,
+      'F1-Score': f1,
+      'time' : matching_time
+})
 
 
 
@@ -137,6 +169,7 @@ metrics.append({
 
 eval_df.to_csv("WDC_products_results_hybrid.csv", index=False)
 
+
 eval_df, matching_time, recall, precision, f1  = lib.run_cross_encoder_evaluation(eval_df,
                              model_name=cross_model,
                              total_true_matches=len(truth_df),
@@ -152,55 +185,26 @@ metrics.append({
       'time' : matching_time
 })
 
-
-
-
-
-'''
-eval_df, blocking_time, recall, precision, f1   =  lib.evaluate_bm25s_blocking(
-    df_a,
-    df_b,
-    truth_df,
-    id_a,
-    id_b,
-    ["normalized_title"],
-    ["normalized_title"],
-    5,
-    ds
+eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+                               total_true_matches=len(truth_df),
 )
 
+
 metrics.append({
-      'Method': 'Canonical BM25 Blocking',
+      'Method': 'Hybrid Colbert Matching',
       'Precision': precision,
       'Recall': recall,
       'F1-Score': f1,
-      'time' : blocking_time
+      'time' : matching_time
 })
 
 
 
-eval_df.to_csv("ABT-BUY_results_bm25_normal_gpt.csv", index=False)
 
-
-eval_df, matching_time, recall, precision, f1  = lib.run_cross_encoder_evaluation(eval_df,
-                             model_name=cross_model,
-                             total_true_matches=len(truth_df),
-                             batch_size=36,
-                             decision_threshold=0.5
-)
-
-metrics.append({
-     'Method': 'BM25 Canonical Cross Matching',
-     'Precision': precision,
-     'Recall': recall,
-     'F1-Score': f1,
-     'time' : matching_time
-})
-'''
 
 results_df = pd.DataFrame(metrics)
 # 5. Export to CSV
-results_df.to_csv('WDC_products_metrics.csv', index=False)
+results_df.to_csv('WDC_products_large_metrics.csv', index=False)
 
 
 

@@ -22,7 +22,7 @@ cols=["name","description"]
 metrics = []
 
 
-'''
+
 #lexical pipeline
 eval_df, blocking_time, recall, precision, f1 =  lib.evaluate_bm25s_blocking(
     df_a,
@@ -57,14 +57,26 @@ eval_df, matching_time, recall, precision, f1  = lib.run_cross_encoder_evaluatio
 )
 
 metrics.append({
-     'Method': 'BM25 Cross Matching',
+       'Method': 'BM25 Cross Matching',
+       'Precision': precision,
+       'Recall': recall,
+       'F1-Score': f1,
+       'time' : matching_time
+})
+
+
+eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+                              total_true_matches=len(truth_df),
+)
+
+
+metrics.append({
+     'Method': 'BM25 Colbert Matching',
      'Precision': precision,
      'Recall': recall,
      'F1-Score': f1,
      'time' : matching_time
 })
-
-
 
 
 
@@ -108,6 +120,19 @@ metrics.append({
 })
 
 
+eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+                               total_true_matches=len(truth_df),
+)
+
+
+metrics.append({
+      'Method': 'Bi-Encoder Colbert Matching',
+      'Precision': precision,
+      'Recall': recall,
+      'F1-Score': f1,
+      'time' : matching_time
+})
+
 
 
 eval_df, blocking_time, recall, precision, f1  =  lib.evaluate_hybrid_pipeline(
@@ -136,6 +161,7 @@ metrics.append({
 
 eval_df.to_csv("ABT-BUY_results_hybrid.csv", index=False)
 
+
 eval_df, matching_time, recall, precision, f1  = lib.run_cross_encoder_evaluation(eval_df,
                              model_name=cross_model,
                              total_true_matches=len(truth_df),
@@ -150,8 +176,19 @@ metrics.append({
       'F1-Score': f1,
       'time' : matching_time
 })
-'''
 
+eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+                               total_true_matches=len(truth_df),
+)
+
+
+metrics.append({
+      'Method': 'Hybrid Colbert Matching',
+      'Precision': precision,
+      'Recall': recall,
+      'F1-Score': f1,
+      'time' : matching_time
+})
 
 
 
@@ -195,6 +232,25 @@ metrics.append({
      'F1-Score': f1,
      'time' : matching_time
 })
+
+
+eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+                                total_true_matches=len(truth_df),
+)
+
+
+metrics.append({
+       'Method': 'BM25 Canonical Colbert Matching',
+       'Precision': precision,
+       'Recall': recall,
+       'F1-Score': f1,
+       'time' : matching_time
+})
+
+
+
+
+
 
 
 results_df = pd.DataFrame(metrics)
