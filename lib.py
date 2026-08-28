@@ -201,8 +201,8 @@ def evaluate_tantivy_blocking(
 
 
     # Create in-memory index with a generous memory arena for the writer
-    #index = tantivy.Index(schema)
-    index = tantivy.Index(schema, path=index_path)
+    index = tantivy.Index(schema)
+    #index = tantivy.Index(schema, path=index_path)
     writer = index.writer(heap_size=100_000_000)
 
     for _, row in df_b.iterrows():
