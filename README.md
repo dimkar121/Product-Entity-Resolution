@@ -77,7 +77,7 @@ pip install -r requirements.txt
 
 ## 🚀 Usage
 
-The repository includes evaluation scripts that run the full pipeline on benchmark datasets. Below is an overview of how the pipeline operates, based on the Abt-Buy evaluation script.
+The repository includes evaluation scripts that run the full pipeline on benchmark datasets. Below is an overview of how the pipeline operates, based on the evaluation script that uses the ABT-BUY benchmark dataset.
 
 ### Running an Evaluation
 
@@ -112,6 +112,21 @@ eval_df, matching_time, recall, precision, f1 = lib.run_cross_encoder_evaluation
 )
 
 ```
+
+---
+
+### 🗄️ Datasets and Execution Scripts
+
+Each benchmark dataset has a dedicated execution script configured with the appropriate data paths, ID columns, and evaluation metrics. 
+
+| Executable Script | Target Dataset |
+| :--- | :--- |
+| `abt_buy.py` | **ABT-BUY** |
+| `amazon_google.py` | **AMAZON-GOOGLE** |
+| `amazon_walmart.py` | **AMAZON-WALMART** |
+| `retailers_clean.py` | **RETAILERS-C** |
+| `retailers_dirty.py` | **RETAILERS-D** |
+| `wdc_products.py` | **WDC-PRODUCTS** |
 
 ---
 
