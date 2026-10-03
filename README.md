@@ -94,6 +94,16 @@ eval_df, matching_time, recall, precision, f1 = lib.run_cross_encoder_evaluation
 
 ---
 
+### 🌟 New Benchmark: RETAILERS
+
+We introduce and publicly release **RETAILERS**, provided by [Pockee](https://pockee.com), a novel fast-moving consumer goods dataset featuring complex cross-lingual noise, embedded promotional logic, and dense brand collisions. 
+
+The benchmark is provided in two variants to rigorously test integration system robustness against authentic e-commerce heterogeneity:
+* **RETAILERS-C:** A curated one-to-one clean subset.
+* **RETAILERS-D:** A many-to-many dirty variant.
+
+---
+
 ### 🗄️ Datasets and Execution Scripts
 
 Each benchmark dataset has a dedicated execution script configured with the appropriate data paths, ID columns, and evaluation metrics. 
