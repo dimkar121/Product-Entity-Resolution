@@ -25,27 +25,6 @@ Once candidate pairs are generated, deep learning models score the pairs to make
 
 ---
 
-## 📁 Project Structure
-
-While the full repository includes various modules, the core evaluation flow relies on a central library (`lib.py`) that orchestrates the data loading, model inference, and metric calculation.
-
-```text
-Product-Entity-Resolution/
-│
-├── data/                       # Contains datasets (e.g., Abt-Buy)
-│   ├── normalized_Abt_gpt.csv  # GPT-normalized Abt product listings
-│   ├── normalized_Buy_gpt.csv  # GPT-normalized Buy product listings
-│   └── truth_abt_buy.csv       # Ground truth matches
-│
-├── lib.py                      # Core functions for blocking, ColBERT, and Cross-Encoders
-├── eval_abt_buy.py             # Evaluation script for the Abt-Buy dataset
-├── README.md                   # Project documentation
-└── requirements.txt            # Python dependencies
-
-```
-
----
-
 ## ⚙️ Installation
 
 1. **Clone the repository:**
