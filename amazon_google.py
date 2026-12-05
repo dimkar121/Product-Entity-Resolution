@@ -1,28 +1,40 @@
 import lib
 import pandas as pd
 BASE_PATH = "./data/"
-df_a = pd.read_csv(f"{BASE_PATH}normalized_Amazon_gpt.csv", encoding='latin1')
-df_b = pd.read_csv(f"{BASE_PATH}normalized_Google_gpt.csv", encoding='latin1')
-if 'id' in df_a.columns:
-    df_a = df_a.rename(columns={'id': 'idAmazon'})
-if 'id' in df_b.columns:
-    df_b = df_b.rename(columns={'id': 'idGoogle'})
 
-truth_df = pd.read_csv(f"{BASE_PATH}truth_amazon_google.csv")
-cross_model="cross-encoder/ms-marco-MiniLM-L6-v2"
-#cross_model="cross-encoder/ms-marco-MiniLM-L12-v2"
-cross_model="cross-encoder/ms-marco-electra-base"
-id_a = "idAmazon"
-id_b =  "idGoogle"
-cols=  ["name","description"]
-ds = "Amazon-Google"
-metrics = []
+def main():
+  df_a = pd.read_csv(f"{BASE_PATH}Amazon_normalized.csv", encoding='latin1')
+  df_b = pd.read_csv(f"{BASE_PATH}Google_normalized.csv", encoding='latin1')
+
+  #df_a_norm, df_b_norm = lib.canonicalize_with_llm(
+  #          df_a=df_a,
+  #          df_b=df_b,
+  #          columns_to_canonicalize=["name","description"],
+  #          output_path_a=f"{BASE_PATH}Amazon_normalized.csv",
+  #          output_path_b=f"{BASE_PATH}Google_normalized.csv",
+  #          new_col_name="canonical_title_qwen",
+  #          model_name="/models/Qwen3-32B"
+  #)
+  
+  
+  if 'id' in df_a.columns:
+     df_a = df_a.rename(columns={'id': 'idAmazon'})
+  if 'id' in df_b.columns:
+     df_b = df_b.rename(columns={'id': 'idGoogle'})
+
+  truth_df = pd.read_csv(f"{BASE_PATH}truth_amazon_google.csv")
+  cross_model="cross-encoder/ms-marco-electra-base"
+  id_a = "idAmazon"
+  id_b =  "idGoogle"
+  cols=  ["name","description"]
+  ds = "Amazon-Google"
+  metrics = []
 
 
 
-
-#lexical pipeline
-eval_df, blocking_time, recall, precision, f1  =  lib.evaluate_bm25s_blocking(
+  
+  #lexical pipeline
+  eval_df, blocking_time, recall, precision, f1  =  lib.evaluate_bm25s_blocking(
     df_a,
     df_b,
     truth_df,
@@ -32,53 +44,67 @@ eval_df, blocking_time, recall, precision, f1  =  lib.evaluate_bm25s_blocking(
     cols,
     5,
     ds
-)
+  )
 
-eval_df.to_csv("AMAZON-GOOGLE_results_bm25.csv", index=False)
-metrics.append({
+  eval_df.to_csv("AMAZON-GOOGLE_results_bm25.csv", index=False)
+  metrics.append({
      'Method': 'BM25 Blocking',
      'Precision': precision,
      'Recall': recall,
      'F1-Score': f1,
      'time' : blocking_time
-})
+  })
 
 
 
 
-eval_df, matching_time, recall, precision, f1 = lib.run_cross_encoder_evaluation(eval_df,
+  eval_df, matching_time, recall, precision, f1 = lib.run_cross_encoder_evaluation(eval_df,
                              model_name=cross_model,
                              total_true_matches=len(truth_df),
                              batch_size=36,
                              decision_threshold=0.5
-)
+  )
 
-metrics.append({
+  metrics.append({
       'Method': 'BM25 Cross Matching',
       'Precision': precision,
       'Recall': recall,
       'F1-Score': f1,
       'time' : matching_time
-})
+  })
 
 
-eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+  eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
                                total_true_matches=len(truth_df),
-)
+  )
 
 
-metrics.append({
+  metrics.append({
       'Method': 'BM25 Colbert Matching',
       'Precision': precision,
       'Recall': recall,
       'F1-Score': f1,
       'time' : matching_time
-})
+  })
 
 
 
+  eval_df, matching_time, recall, precision, f1 = lib.run_local_llm_evaluation(
+      eval_df=eval_df,
+      total_true_matches=len(truth_df),
+      model_name="/models/Qwen3-32B"
+  )
 
-eval_df,blocking_time, recall, precision, f1 = lib.evaluate_biencoder_scoring(
+  metrics.append({
+       'Method': 'BM25 Local LLM  Matching',
+       'Precision': precision,
+       'Recall': recall,
+       'F1-Score': f1,
+       'time' : matching_time
+  })
+
+
+  eval_df,blocking_time, recall, precision, f1 = lib.evaluate_biencoder_scoring(
     df_a = df_a,
     df_b = df_b,
     truth_df = truth_df,
@@ -88,54 +114,64 @@ eval_df,blocking_time, recall, precision, f1 = lib.evaluate_biencoder_scoring(
     text_columns_b = cols,
     model_name = 'BAAI/bge-small-en-v1.5', # Blazing fast sentence transformer
     dataset_name = ds
-)
+  )
 
-metrics.append({
+  metrics.append({
        'Method': 'Bi-Encoder Blocking',
        'Precision': precision,
        'Recall': recall,
        'F1-Score': f1,
        'time' : blocking_time
-})
+  })
 
-eval_df.to_csv("AMAZON-GOOGLE_results_bienc.csv", index=False)
+  eval_df.to_csv("AMAZON-GOOGLE_results_bienc.csv", index=False)
 
 
 
-eval_df, matching_time, recall, precision, f1 = lib.run_cross_encoder_evaluation(eval_df,
+  eval_df, matching_time, recall, precision, f1 = lib.run_cross_encoder_evaluation(eval_df,
                              model_name=cross_model,
                              total_true_matches=len(truth_df),
                              batch_size=36,
                              decision_threshold=0.5
-)
+  )
 
-metrics.append({
+  metrics.append({
       'Method': 'Bi-Encoder Cross Matching',
       'Precision': precision,
       'Recall': recall,
       'F1-Score': f1,
       'time' : matching_time
-})
+  })
 
-eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+  eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
                                total_true_matches=len(truth_df),
-)
+  )
 
 
-metrics.append({
+  metrics.append({
       'Method': 'Bi-Encoder Colbert Matching',
       'Precision': precision,
       'Recall': recall,
       'F1-Score': f1,
       'time' : matching_time
-})
+  })
+
+  eval_df, matching_time, recall, precision, f1 = lib.run_local_llm_evaluation(
+      eval_df=eval_df,
+      total_true_matches=len(truth_df),
+      model_name="/models/Qwen3-32B"
+  )
+
+  metrics.append({
+       'Method': 'Bi-Encoder Local LLM  Matching',
+       'Precision': precision,
+       'Recall': recall,
+       'F1-Score': f1,
+       'time' : matching_time
+  })
 
 
-
-
-
-
-eval_df, blocking_time, recall, precision, f1 = lib.evaluate_hybrid_pipeline(
+  eval_df, blocking_time, recall, precision, f1 = lib.evaluate_hybrid_pipeline(
     df_a=df_a,
     df_b=df_b,
     truth_df=truth_df,
@@ -147,112 +183,170 @@ eval_df, blocking_time, recall, precision, f1 = lib.evaluate_hybrid_pipeline(
     fetch_k=40,                # Pull top 2 from BM25 and FAISS (kept small for mock data)
     final_k=5,                # Return the absolute top 2 fused results
     dataset_name=ds
-)
+  )
 
-metrics.append({
+  metrics.append({
        'Method': 'Hybrid Blocking',
        'Precision': precision,
        'Recall': recall,
        'F1-Score': f1,
        'time' : blocking_time
-})
+  })
 
-eval_df.to_csv("AMAZON-GOOGLE_results_hybrid.csv", index=False)
-
-
+  eval_df.to_csv("AMAZON-GOOGLE_results_hybrid.csv", index=False)
 
 
-eval_df, matching_time, recall, precision, f1 = lib.run_cross_encoder_evaluation(eval_df,
+  eval_df, matching_time, recall, precision, f1 = lib.run_cross_encoder_evaluation(eval_df,
                              model_name=cross_model,
                              total_true_matches=len(truth_df),
                              batch_size=36,
                              decision_threshold=0.5
-)
+  )
 
-metrics.append({
+  metrics.append({
        'Method': 'Hybrid Cross Matching',
        'Precision': precision,
        'Recall': recall,
        'F1-Score': f1,
        'time' : matching_time
-})
+  })
 
-eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+  eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
                                total_true_matches=len(truth_df),
-)
+  )
 
 
-metrics.append({
+  metrics.append({
       'Method': 'Hybrid Colbert Matching',
       'Precision': precision,
       'Recall': recall,
       'F1-Score': f1,
       'time' : matching_time
-})
+  })
 
 
+  eval_df, matching_time, recall, precision, f1 = lib.run_local_llm_evaluation(
+      eval_df=eval_df,
+      total_true_matches=len(truth_df),
+      model_name="/models/Qwen3-32B"
+  )
+
+  metrics.append({
+      'Method': 'Hybrid Local LLM  Matching',
+       'Precision': precision,
+       'Recall': recall,
+       'F1-Score': f1,
+       'time' : matching_time
+  })
 
 
-
-eval_df, blocking_time, recall, precision, f1  =  lib.evaluate_bm25s_blocking(
+  eval_df, blocking_time, recall, precision, f1  =  lib.evaluate_bm25s_blocking(
     df_a,
     df_b,
     truth_df,
     id_a ,
     id_b,
-    ["normalized_title"],
-    ["normalized_title"],
+    ["canonical_title_gpt"],
+    ["canonical_title_gpt"],
     5,
     ds
-)
+  )
 
-metrics.append({
-       'Method': 'Canonical BM25 Blocking',
+  metrics.append({
+       'Method': 'Canonical BM25 Blocking gpt',
        'Precision': precision,
        'Recall': recall,
        'F1-Score': f1,
        'time' : blocking_time
-})
-eval_df.to_csv("AMAZON-GOOGLE_results_bm25_normal.csv", index=False)
+  })
+  eval_df.to_csv("AMAZON-GOOGLE_results_bm25_normal.csv", index=False)
 
 
-eval_df, matching_time, recall, precision, f1 = lib.run_cross_encoder_evaluation(eval_df,
+  eval_df, matching_time, recall, precision, f1 = lib.run_cross_encoder_evaluation(eval_df,
                              model_name=cross_model,
                              total_true_matches=len(truth_df),
                              batch_size=36,
                              decision_threshold=0.5
-)
+  )
 
-metrics.append({
-      'Method': 'BM25 Canonical Cross Matching',
+  metrics.append({
+      'Method': 'BM25 Canonical Cross Matching gpt',
       'Precision': precision,
       'Recall': recall,
       'F1-Score': f1,
       'time' : matching_time
-})
+  })
 
-eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+  eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
                                total_true_matches=len(truth_df),
-)
+  )
 
 
-metrics.append({
-      'Method': 'BM25 Canonical Colbert Matching',
+  metrics.append({
+      'Method': 'BM25 Canonical Colbert Matching gpt',
       'Precision': precision,
       'Recall': recall,
       'F1-Score': f1,
       'time' : matching_time
-})
+  })
+  
+
+  eval_df, blocking_time, recall, precision, f1  =  lib.evaluate_bm25s_blocking(
+     df_a,
+     df_b,
+     truth_df,
+     id_a ,
+     id_b,
+     ["canonical_title_qwen"],
+     ["canonical_title_qwen"],
+     5,
+     ds
+  )
+
+  metrics.append({
+        'Method': 'Canonical BM25 Blocking qwen',
+        'Precision': precision,
+        'Recall': recall,
+        'F1-Score': f1,
+        'time' : blocking_time
+  })
+  eval_df.to_csv("AMAZON-GOOGLE_results_bm25_normal.csv", index=False)
 
 
+  eval_df, matching_time, recall, precision, f1 = lib.run_cross_encoder_evaluation(eval_df,
+                              model_name=cross_model,
+                              total_true_matches=len(truth_df),
+                              batch_size=36,
+                              decision_threshold=0.5
+  )
 
+  metrics.append({
+       'Method': 'BM25 Canonical Cross Matching qwen',
+       'Precision': precision,
+       'Recall': recall,
+       'F1-Score': f1,
+       'time' : matching_time
+  })
 
+  eval_df, matching_time, recall, precision, f1  = lib.run_colbert_evaluation(eval_df,
+                                total_true_matches=len(truth_df),
+  )
 
-results_df = pd.DataFrame(metrics)
- # 5. Export to CSV
-results_df.to_csv('AMAZON-GOOGLE_metrics.csv', index=False)
+  metrics.append({
+       'Method': 'BM25 Canonical Colbert Matching qwen',
+       'Precision': precision,
+       'Recall': recall,
+       'F1-Score': f1,
+       'time' : matching_time
+  })
 
+  results_df = pd.DataFrame(metrics)
+  # 5. Export to CSV
+  results_df.to_csv('AMAZON-GOOGLE_metrics.csv', index=False)
 
+  
+if __name__ == "__main__":
+       main()
 
 
 
