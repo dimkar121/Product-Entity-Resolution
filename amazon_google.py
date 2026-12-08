@@ -88,7 +88,7 @@ def main():
   })
 
 
-
+  
   eval_df, matching_time, recall, precision, f1 = lib.run_local_llm_evaluation(
       eval_df=eval_df,
       total_true_matches=len(truth_df),
@@ -101,6 +101,20 @@ def main():
        'Recall': recall,
        'F1-Score': f1,
        'time' : matching_time
+  })
+  
+  eval_df, matching_time, recall, precision, f1 = lib.run_remote_llm_evaluation(
+       eval_df=eval_df,
+       total_true_matches=len(truth_df),
+       model_name="gemma-4-31b-it",
+  )
+
+  metrics.append({
+        'Method': 'BM25 Remote LLM Matching',
+        'Precision': precision,
+        'Recall': recall,
+        'F1-Score': f1,
+        'time' : matching_time
   })
 
 
@@ -156,6 +170,7 @@ def main():
       'time' : matching_time
   })
 
+  
   eval_df, matching_time, recall, precision, f1 = lib.run_local_llm_evaluation(
       eval_df=eval_df,
       total_true_matches=len(truth_df),
@@ -168,6 +183,20 @@ def main():
        'Recall': recall,
        'F1-Score': f1,
        'time' : matching_time
+  })
+  
+  eval_df, matching_time, recall, precision, f1 = lib.run_remote_llm_evaluation(
+       eval_df=eval_df,
+       total_true_matches=len(truth_df),
+       model_name="gemma-4-31b-it",
+  )
+
+  metrics.append({
+        'Method': 'Bi-Encoder Remote LLM Matching',
+        'Precision': precision,
+        'Recall': recall,
+        'F1-Score': f1,
+        'time' : matching_time
   })
 
 
@@ -224,7 +253,7 @@ def main():
       'time' : matching_time
   })
 
-
+  
   eval_df, matching_time, recall, precision, f1 = lib.run_local_llm_evaluation(
       eval_df=eval_df,
       total_true_matches=len(truth_df),
@@ -238,22 +267,37 @@ def main():
        'F1-Score': f1,
        'time' : matching_time
   })
+  
 
+  eval_df, matching_time, recall, precision, f1 = lib.run_remote_llm_evaluation(
+       eval_df=eval_df,
+       total_true_matches=len(truth_df),
+       model_name="gemma-4-31b-it",
+  )
 
+  metrics.append({
+        'Method': 'Hybrid Remote LLM Matching',
+        'Precision': precision,
+        'Recall': recall,
+        'F1-Score': f1,
+        'time' : matching_time
+  })
+  
+  
   eval_df, blocking_time, recall, precision, f1  =  lib.evaluate_bm25s_blocking(
     df_a,
     df_b,
     truth_df,
     id_a ,
     id_b,
-    ["canonical_title_gpt"],
-    ["canonical_title_gpt"],
+    ["canonical_title_gemma"],
+    ["canonical_title_gemma"],
     5,
     ds
   )
 
   metrics.append({
-       'Method': 'Canonical BM25 Blocking gpt',
+       'Method': 'Canonical BM25 Blocking gemma',
        'Precision': precision,
        'Recall': recall,
        'F1-Score': f1,
@@ -270,7 +314,7 @@ def main():
   )
 
   metrics.append({
-      'Method': 'BM25 Canonical Cross Matching gpt',
+      'Method': 'BM25 Canonical Cross Matching gemma',
       'Precision': precision,
       'Recall': recall,
       'F1-Score': f1,
@@ -283,7 +327,7 @@ def main():
 
 
   metrics.append({
-      'Method': 'BM25 Canonical Colbert Matching gpt',
+      'Method': 'BM25 Canonical Colbert Matching gemma',
       'Precision': precision,
       'Recall': recall,
       'F1-Score': f1,
@@ -343,7 +387,7 @@ def main():
   results_df = pd.DataFrame(metrics)
   # 5. Export to CSV
   results_df.to_csv('AMAZON-GOOGLE_metrics.csv', index=False)
-
+  
   
 if __name__ == "__main__":
        main()

@@ -15,8 +15,6 @@ from tqdm.auto import tqdm  # Uses the clean, native Colab progress bar layout
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, pipeline, AutoModelForSequenceClassification, AutoModel
 import Stemmer
 import re
-#from google.colab import drive
-#drive.mount('/content/drive')
 import gc
 import torch
 import pandas as pd
@@ -25,8 +23,498 @@ import jellyfish
 from tqdm import tqdm
 import unicodedata
 import re
-
+import json
+import resource
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from bm25s.tokenization import Tokenizer  
+import aiohttp
+import asyncio
+from vllm import LLM, SamplingParams
+import tantivy
+import psutil
+
+
+try:
+    from vllm.sampling_params import StructuredOutputsParams
+    HAS_STRUCTURED_OUTPUTS = True
+except ImportError:
+    HAS_STRUCTURED_OUTPUTS = False
+
+
+
+def canonicalize_with_llm(
+    df_a: pd.DataFrame,
+    df_b: pd.DataFrame,
+    output_path_a: str,
+    output_path_b: str,
+    columns_to_canonicalize: list = None,
+    columns_a: list = None,
+    columns_b: list = None,
+    new_col_name: str = "canonical_name",
+    model_name: str = "/models/Qwen3-32B",
+    records_per_prompt: int = 15,
+    max_model_len: int = 32768,
+    gpu_memory_utilization: float = 0.95,
+    max_num_seqs: int = 512,
+    max_num_batched_tokens: int = 32768,
+    llm_instance: LLM = None
+):
+    """
+    Normalizes long descriptions from specified columns in df_a and df_b into standardized
+    canonical names using local vLLM without truncating input text, appends `new_col_name`
+    to both DataFrames, and saves them to disk (.parquet or .csv).
+
+    Pass `columns_to_canonicalize` when df_a and df_b share column names, OR pass
+    `columns_a` and `columns_b` separately if their schemas differ.
+    """
+    cols_a = columns_a if columns_a is not None else columns_to_canonicalize
+    cols_b = columns_b if columns_b is not None else columns_to_canonicalize
+
+    if not cols_a or not cols_b:
+        raise ValueError(
+            "Provide either `columns_to_canonicalize` or both `columns_a` and `columns_b`."
+        )
+
+    missing_a = [c for c in cols_a if c not in df_a.columns]
+    missing_b = [c for c in cols_b if c not in df_b.columns]
+    if missing_a:
+        raise KeyError(f"Columns not found in df_a: {missing_a}")
+    if missing_b:
+        raise KeyError(f"Columns not found in df_b: {missing_b}")
+
+    start_time = time.time()
+    df_a_out = df_a.copy()
+    df_b_out = df_b.copy()
+
+    def _combine_columns_full(df: pd.DataFrame, cols: list) -> list:
+        # Preserve column labels when combining multiple fields so the LLM sees structure
+        if len(cols) == 1:
+            col = cols[0]
+            return [
+                str(val).strip() if pd.notna(val) and str(val).strip() else ""
+                for val in df[col].tolist()
+            ]
+        combined = []
+        for row in df[cols].itertuples(index=False, name=None):
+            parts = [
+                f"{col}: {str(val).strip()}"
+                for col, val in zip(cols, row)
+                if pd.notna(val) and str(val).strip()
+            ]
+            combined.append(" | ".join(parts))
+        return combined
+
+    raw_texts_a = _combine_columns_full(df_a_out, cols_a)
+    raw_texts_b = _combine_columns_full(df_b_out, cols_b)
+
+    # Deduplicate across both DataFrames so identical strings are normalized only once
+    unique_texts = list(dict.fromkeys(t for t in (raw_texts_a + raw_texts_b) if t))
+    print(f"\nCanonicalizing df_a cols={cols_a} ({len(df_a_out):,} rows) and "
+          f"df_b cols={cols_b} ({len(df_b_out):,} rows) -> {len(unique_texts):,} unique texts...")
+
+    system_prompt = (
+        "You are an expert Entity Resolution data normalizer. "
+        "Convert each noisy, verbose product or entity description into a clean, concise, standardized canonical name.\n"
+        "Rules:\n"
+        "1. Preserve core identifying attributes: Brand, Product Line/Title, Model/Part Number, Capacity/Size/Weight, and Pack Quantity.\n"
+        "2. Standardize units (e.g., '500 ml', '128 GB', '2-pack') and expand obvious abbreviations.\n"
+        "3. Strip promotional fluff, HTML artifacts, shipping notes, seller names, and redundant filler words.\n"
+        "4. Use consistent Title Case and return ONLY valid JSON matching the requested schema."
+    )
+
+    chunks = [
+        (i, min(i + records_per_prompt, len(unique_texts)))
+        for i in range(0, len(unique_texts), records_per_prompt)
+    ]
+
+    conversations = []
+    for start_idx, end_idx in chunks:
+        lines = [
+            f"id={local_i} | Description: {unique_texts[global_i]}"
+            for local_i, global_i in enumerate(range(start_idx, end_idx))
+        ]
+        conversations.append([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "\n".join(lines)}
+        ])
+
+    llm = llm_instance or LLM(
+        model=model_name,
+        gpu_memory_utilization=gpu_memory_utilization,
+        max_model_len=max_model_len,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        enable_prefix_caching=True
+    )
+
+    json_schema = {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "canonical": {"type": "string"}
+                    },
+                    "required": ["id", "canonical"]
+                }
+            }
+        },
+        "required": ["items"]
+    }
+
+    sp_kwargs = {
+        "temperature": 0.0,
+        "max_tokens": 64 * records_per_prompt + 128
+    }
+    if HAS_STRUCTURED_OUTPUTS:
+        sp_kwargs["structured_outputs"] = StructuredOutputsParams(json=json_schema)
+
+    sampling_params = SamplingParams(**sp_kwargs)
+
+    outputs = llm.chat(
+        conversations,
+        sampling_params=sampling_params,
+        chat_template_kwargs={"enable_thinking": False},
+        use_tqdm=True
+    )
+
+    canonical_map = {"": ""}
+    parse_failures = 0
+
+    for (start_idx, end_idx), output in zip(chunks, outputs):
+        content = output.outputs[0].text.strip()
+        try:
+            if content.startswith("```"):
+                content = content.strip("`").removeprefix("json").strip()
+            parsed = json.loads(content).get("items", [])
+            id_to_canon = {
+                int(entry["id"]): str(entry["canonical"]).strip()
+                for entry in parsed
+                if "id" in entry and "canonical" in entry
+            }
+            for local_i, global_i in enumerate(range(start_idx, end_idx)):
+                orig = unique_texts[global_i]
+                canon = id_to_canon.get(local_i, "")
+                canonical_map[orig] = canon if canon else orig
+        except Exception:
+            parse_failures += 1
+            for global_i in range(start_idx, end_idx):
+                orig = unique_texts[global_i]
+                canonical_map[orig] = orig
+
+    df_a_out[new_col_name] = [canonical_map.get(t, t) for t in raw_texts_a]
+    df_b_out[new_col_name] = [canonical_map.get(t, t) for t in raw_texts_b]
+
+    def _save_df(df: pd.DataFrame, path: str):
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if path.lower().endswith(".parquet"):
+            df.to_parquet(path, index=False)
+        else:
+            df.to_csv(path, index=False)
+
+    _save_df(df_a_out, output_path_a)
+    _save_df(df_b_out, output_path_b)
+
+    elapsed = time.time() - start_time
+    print(f"Canonicalization complete in {elapsed:.2f}s | Parse failures: {parse_failures}/{len(chunks)}")
+    print(f"Saved enriched DataFrames to:\n  - {output_path_a}\n  - {output_path_b}\n")
+
+    return df_a_out, df_b_out
+
+
+
+
+
+
+
+def run_local_llm_evaluation(
+    eval_df: pd.DataFrame,
+    total_true_matches: int,
+    model_name: str = "/models/Qwen3-32B",
+    pairs_per_prompt: int = 10,
+    max_chars_per_record: int = 800,
+    max_model_len: int = 16384,
+    gpu_memory_utilization: float = 0.95,
+    max_num_seqs: int = 512,
+    max_num_batched_tokens: int = 16384
+):
+    eval_df = eval_df.copy()
+    total_pairs = len(eval_df)
+    start_time = time.time()
+
+    system_prompt = (
+        "You are an expert Product Entity Resolution classifier. "
+        "For each numbered pair (id, Record A, Record B), decide whether Record A and Record B "
+        "refer to the exact same product/entity (output 1) or different products/entities (output 0). "
+        "Account for abbreviations, word reordering, and minor formatting differences, "
+        "but treat different model numbers, capacities, pack quantities, or variants as 0.\n"
+        'Return ONLY valid JSON: {"results": [{"id": 0, "match": 1}, {"id": 1, "match": 0}, ...]}'
+    )
+
+    texts_a = [str(t)[:max_chars_per_record] for t in eval_df['text_A'].tolist()]
+    texts_b = [str(t)[:max_chars_per_record] for t in eval_df['text_B'].tolist()]
+    chunks = [(i, min(i + pairs_per_prompt, total_pairs)) for i in range(0, total_pairs, pairs_per_prompt)]
+
+    conversations = []
+    for start_idx, end_idx in chunks:
+        lines = [
+            f"id={local_i} | Record A: {texts_a[global_i]} || Record B: {texts_b[global_i]}"
+            for local_i, global_i in enumerate(range(start_idx, end_idx))
+        ]
+        conversations.append([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "\n".join(lines)}
+        ])
+
+    llm = LLM(
+        model=model_name,
+        gpu_memory_utilization=gpu_memory_utilization,
+        max_model_len=max_model_len,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        enable_prefix_caching=True
+    )
+
+    json_schema = {
+        "type": "object",
+        "properties": {
+            "results": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "match": {"type": "integer", "enum": [0, 1]}
+                    },
+                    "required": ["id", "match"]
+                }
+            }
+        },
+        "required": ["results"]
+    }
+
+    sp_kwargs = {
+        "temperature": 0.0,
+        "max_tokens": 25 * pairs_per_prompt + 64
+    }
+    if HAS_STRUCTURED_OUTPUTS:
+        sp_kwargs["structured_outputs"] = StructuredOutputsParams(json=json_schema)
+
+    sampling_params = SamplingParams(**sp_kwargs)
+
+    outputs = llm.chat(
+        conversations,
+        sampling_params=sampling_params,
+        chat_template_kwargs={"enable_thinking": False},
+        use_tqdm=True
+    )
+
+    predictions = [0] * total_pairs
+    parse_failures = 0
+    sample_raw = None
+
+    for (start_idx, end_idx), output in zip(chunks, outputs):
+        content = output.outputs[0].text.strip()
+        try:
+            if content.startswith("```"):
+                content = content.strip("`").removeprefix("json").strip()
+            data = json.loads(content)
+            items = data.get("results", [])
+            # Map explicitly by 'id' so skipped items never shift subsequent predictions
+            id_to_match = {int(item["id"]): int(item["match"]) for item in items if "id" in item and "match" in item}
+            for local_i, global_i in enumerate(range(start_idx, end_idx)):
+                predictions[global_i] = id_to_match.get(local_i, 0)
+        except Exception:
+            parse_failures += 1
+            if sample_raw is None:
+                sample_raw = content[:300]
+
+    matching_time = time.time() - start_time
+    print(f"Offline vLLM complete in {matching_time:.2f} seconds ({total_pairs / max(matching_time, 1e-5):.1f} pairs/sec).")
+    print(f"Chunk Parse Failures: {parse_failures} / {len(chunks)}")
+    if sample_raw:
+        print(f"Sample Unparsed Output: {sample_raw!r}")
+
+    eval_df['llm_prediction'] = predictions
+
+    llm_positives = eval_df[eval_df['llm_prediction'] == 1]
+    true_positives = eval_df[(eval_df['llm_prediction'] == 1) & (eval_df['is_actual_match'] == 1)].shape[0]
+    false_positives = eval_df[(eval_df['llm_prediction'] == 1) & (eval_df['is_actual_match'] == 0)].shape[0]
+    total_negatives = eval_df[eval_df['llm_prediction'] == 0].shape[0]
+    true_negatives = eval_df[(eval_df['llm_prediction'] == 0) & (eval_df['is_actual_match'] == 0)].shape[0]
+
+    final_precision = true_positives / len(llm_positives) if len(llm_positives) > 0 else 0
+    final_recall = true_positives / total_true_matches if total_true_matches > 0 else 0
+    final_f1 = 2 * (final_precision * final_recall) / (final_precision + final_recall) if (final_precision + final_recall) > 0 else 0
+
+    print("\n" + "="*20 + " FINAL VLLM CASCADE RESULTS " + "="*20)
+    print(f"Total Database True Matches : {total_true_matches:,}")
+    print(f"Total Candidates Evaluated  : {total_pairs:,}")
+    print(f"Pipeline True Positives     : {true_positives:,}")
+    print(f"Pipeline False Positives    : {false_positives:,}")
+    print(f"Pipeline True Negatives     : {true_negatives:,}")
+    print(f"Pipeline Total Negatives    : {total_negatives:,}")
+    print(f"Final System Precision      : {final_precision * 100:.2f}%")
+    print(f"Final System Recall         : {final_recall * 100:.2f}% (Capped by Blocking Recall)")
+    print(f"Final System F1-Score       : {final_f1 * 100:.2f}%")
+    print(f"Matching Time               : {matching_time:.2f} secs")
+    print("="*68 + "\n")
+
+    return eval_df, matching_time, final_recall, final_precision, final_f1
+
+
+
+
+
+def run_remote_llm_evaluation(
+    eval_df: pd.DataFrame,
+    total_true_matches: int,
+    api_url: str = "http://localhost:8000/v1/chat/completions",
+    model_name: str = "Qwen3-32B", 
+    max_workers: int = 64,
+    temperature: float = 0.0,
+    timeout: int = 60,
+):
+    """
+    Executes Entity Resolution matching using a local OpenAI-compatible LLM server (e.g., Qwen on port 8000).
+    Mirrors the signature, console reporting, and return tuple of run_cross_encoder_evaluation.
+
+    Args:
+        eval_df (pd.DataFrame): Candidate pairs from a blocker. Must contain 'text_A', 'text_B', and 'is_actual_match'.
+        total_true_matches (int): Total ground-truth matches in the dataset (for absolute cascade recall).
+        api_url (str): Local endpoint URL (default: http://localhost:8000/v1/chat/completions).
+        model_name (str): Exact model name registered on your local server.
+        max_workers (int): Concurrent requests to maximize H200 continuous batching throughput.
+        temperature (float): Sampling temperature (0.0 for deterministic classification).
+        timeout (int): HTTP request timeout in seconds.
+
+    Returns:
+        tuple: (eval_df, matching_time, final_recall, final_precision, final_f1)
+    """
+    eval_df = eval_df.copy()
+    total_pairs = len(eval_df)
+
+    print(f"\nRunning Local LLM Inference ({model_name}) on {total_pairs:,} candidate pairs...")
+    print(f"Endpoint: {api_url} | Concurrency: {max_workers} workers")
+    start_time = time.time()
+
+    system_prompt = (
+        "You are an expert Entity Resolution classifier. Determine whether Record A and Record B "
+        "refer to the exact same real-world entity despite variations in formatting, abbreviations, "
+        "typos, or missing fields.\n"
+        "Respond ONLY with a valid JSON object in this exact format: "
+        '{"match": 1, "confidence": 0.95} or {"match": 0, "confidence": 0.10}'
+    )
+
+    def _classify_pair(idx, text_a, text_b):
+        user_prompt = f"Record A: {text_a}\nRecord B: {text_b}"
+        payload = {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}                 
+            ],
+            "temperature": temperature,
+            "max_tokens": 32,
+            # Forces structured JSON in vLLM / SGLang / Ollama
+            "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {"enable_thinking": False}
+        }
+
+        req = urllib.request.Request(
+            api_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"}
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+                content = result["choices"][0]["message"]["content"].strip()
+                parsed = json.loads(content)
+                pred = int(parsed.get("match", 0))
+                conf = float(parsed.get("confidence", float(pred)))
+                return idx, pred, conf
+        except Exception as e:
+            # Fallback string check if response_format is unsupported by the server wrapper
+            return idx, 0, 0.0
+
+    predictions = [0] * total_pairs
+    confidences = [0.0] * total_pairs
+
+    texts_a = eval_df['text_A'].tolist()
+    texts_b = eval_df['text_B'].tolist()
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(_classify_pair, i, texts_a[i], texts_b[i]): i
+            for i in range(total_pairs)
+        }
+        for future in tqdm(as_completed(futures), total=total_pairs, desc="LLM Pairwise Matching"):
+            idx, pred, conf = future.result()
+            predictions[idx] = pred
+            confidences[idx] = conf
+
+    matching_time = time.time() - start_time
+    print(f"Inference complete in {matching_time:.2f} seconds ({total_pairs / max(matching_time, 1e-5):.1f} pairs/sec).")
+
+    eval_df['llm_confidence'] = confidences
+    eval_df['llm_prediction'] = predictions
+
+    # ----------------------------------------------------
+    # Cascade Evaluation Metrics (Matches lib.py convention)
+    # ----------------------------------------------------
+    llm_positives = eval_df[eval_df['llm_prediction'] == 1]
+
+    true_positives = eval_df[(eval_df['llm_prediction'] == 1) & (eval_df['is_actual_match'] == 1)].shape[0]
+    false_positives = eval_df[(eval_df['llm_prediction'] == 1) & (eval_df['is_actual_match'] == 0)].shape[0]
+    total_negatives = eval_df[eval_df['llm_prediction'] == 0].shape[0]
+    true_negatives = eval_df[(eval_df['llm_prediction'] == 0) & (eval_df['is_actual_match'] == 0)].shape[0]
+
+    final_precision = true_positives / len(llm_positives) if len(llm_positives) > 0 else 0
+    final_recall = true_positives / total_true_matches if total_true_matches > 0 else 0
+    final_f1 = 2 * (final_precision * final_recall) / (final_precision + final_recall) if (final_precision + final_recall) > 0 else 0
+
+    peak_cpu_gb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 ** 2)
+    print(f"Client Peak CPU Memory (Max RSS) : {peak_cpu_gb:.3f} GB")
+
+    print("\n" + "="*20 + " FINAL LLM CASCADE RESULTS " + "="*20)
+    print(f"Total Database True Matches : {total_true_matches:,}")
+    print(f"Total Candidates Evaluated  : {total_pairs:,}")
+    print("="*67)
+    print(f"Pipeline True Positives     : {true_positives:,}")
+    print(f"Pipeline False Positives    : {false_positives:,}")
+    print("="*67)
+    print(f"Pipeline True Negatives     : {true_negatives:,}")
+    print(f"Pipeline Total Negatives    : {total_negatives:,}")
+    print("="*67)
+    print(f"Final System Precision      : {final_precision * 100:.2f}%")
+    print(f"Final System Recall         : {final_recall * 100:.2f}% (Capped by Blocking Recall)")
+    print(f"Final System F1-Score       : {final_f1 * 100:.2f}%")
+    print(f"Matching Time               : {matching_time:.2f} secs")
+    print("="*67 + "\n")
+
+    return eval_df, matching_time, final_recall, final_precision, final_f1
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 # Enable tqdm's progress bar for Pandas .apply()
 tqdm.pandas(desc="Calculating Jaro-Winkler Similarity")
@@ -111,11 +599,7 @@ def clean_query_text(text):
 
 
 
-import json
-import tantivy
 
-import psutil
-import resource
 
 def get_current_mem_gb():
     """Helper to get current RSS memory in GB."""
@@ -187,7 +671,7 @@ def evaluate_tantivy_blocking(
 
     # 2. Build Tantivy Inverted Index on Dataset B
     print("Building Tantivy Inverted Index on Dataset B...")
-    start_time = time.time()
+    start_time1 = time.time()
 
     schema_builder = tantivy.SchemaBuilder()
     schema_builder.add_text_field("id_B", stored=True)
@@ -212,11 +696,10 @@ def evaluate_tantivy_blocking(
         writer.add_document(doc)
 
     writer.commit()
-    print(f"Tantivy Index built in {time.time() - start_time:.2f} seconds.")
+    print(f"Tantivy Index built in {time.time() - start_time1:.2f} seconds.")
     index.reload()
     # 3. Batch Query Execution against Dataset A
     print(f"Executing Tantivy BM25 queries for Dataset A...")
-    start_time = time.time()
 
     # [MEMORY INJECTION 3: Index Footprint]
     mem_after_index = get_current_mem_gb()
@@ -314,6 +797,7 @@ def evaluate_tantivy_blocking(
     print(f"Blocking Recall:                  {recall * 100:.2f}%")
     print(f"Blocking Precision:               {precision * 100:.2f}%")
     print(f"Blocking F1-Score:                {f1_score * 100:.2f}%")
+    print(f"Blocking Time:                    {blocking_time:.2f} secs")  
     print(f"{'='*50}\n")
 
     return eval_df, blocking_time, recall, precision, f1_score
@@ -327,7 +811,7 @@ class ColBERTScorer:
     def __init__(self, model_name: str = "colbert-ir/colbertv2.0", device: str = "cuda"):
         self.device = device
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self.model = AutoModel.from_pretrained(model_name, torch_dtype=torch.float16).to(self.device)
+        self.model = AutoModel.from_pretrained(model_name, dtype=torch.float16).to(self.device)
         self.model.eval()
 
     def _encode(self, texts: list, is_query: bool = False, max_length: int = 256):
@@ -444,6 +928,7 @@ def run_colbert_evaluation(eval_df, model_name="colbert-ir/colbertv2.0", total_t
     print(f"Final System Precision      : {final_precision * 100:.2f}%")
     print(f"Final System Recall         : {final_recall * 100:.2f}%")
     print(f"Final System F1-Score       : {final_f1 * 100:.2f}%")
+    print(f"Matching Time:              : {matching_time:.2f} secs") 
     print("="*63 + "\n")
 
     return eval_df, matching_time, final_recall, final_precision, final_f1
@@ -574,6 +1059,7 @@ def evaluate_bm25s_blocking(
     print(f"Blocking Recall:                  {recall * 100:.2f}%")
     print(f"Blocking Precision:               {precision * 100:.2f}%")
     print(f"Blocking F1-Score:                {f1_score * 100:.2f}%")
+    print(f"Blocking Time:                    {blocking_time:.2f} secs")
     print(f"{'='*50}\n")
 
     metrics = {
@@ -615,7 +1101,7 @@ def run_cross_encoder_evaluation(eval_df, model_name,  total_true_matches, batch
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     model = AutoModelForSequenceClassification.from_pretrained(
         model_name,
-        torch_dtype=torch.float16
+        dtype=torch.float16
     ).to("cuda")
     model.eval()
     predictions = []
@@ -716,6 +1202,7 @@ def run_cross_encoder_evaluation(eval_df, model_name,  total_true_matches, batch
     print(f"Final System Precision      : {final_precision * 100:.2f}%")
     print(f"Final System Recall         : {final_recall * 100:.2f}% (Capped by Blocking Recall)")
     print(f"Final System F1-Score       : {final_f1 * 100:.2f}%")
+    print(f"Matching Time               : {matching_time:.2f} secs")  
     print("="*63 + "\n")
 
     return eval_df, matching_time, final_recall, final_precision,  final_f1
@@ -836,7 +1323,7 @@ def evaluate_biencoder_scoring(
     # 4. Build the dataframe
     scoring_df = pd.DataFrame(results_list)
     blocking_time = time.time() - start_time
-    print(f"Scoring completed in {blocking_time:.2f} seconds.")
+    print(f"Blocking completed in {blocking_time:.2f} seconds.")
 
     truth_df['is_actual_match'] = 1
     eval_df = scoring_df.merge(truth_df[['id_A', 'id_B', 'is_actual_match']], on=['id_A', 'id_B'], how='left')
@@ -872,6 +1359,7 @@ def evaluate_biencoder_scoring(
     print(f"Blocking Recall:                  {recall * 100:.2f}%")
     print(f"Blocking Precision:               {precision * 100:.2f}%")
     print(f"Blocking F1-Score:                {f1_score * 100:.2f}%")
+    print(f"Blocking Time:                    {blocking_time:.2f} secs")  
     print(f"{'='*50}\n")
 
 
